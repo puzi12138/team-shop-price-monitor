@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+dist*/
+*.zip
+*.sqlite3*
+team-cache.json
+refresh.lock
+portable-build-*/
+tmp*/
+常用店铺.json
+常用店铺.json.*

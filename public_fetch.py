@@ -1,0 +1,117 @@
+"""Read public shop pages and catalogue APIs with host-level backoff."""
+import ipaddress
+import json
+import re
+import socket
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.error import HTTPError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+def public_url(address):
+    parts = urlsplit(str(address).strip())
+    host = (parts.hostname or "").rstrip(".").lower()
+    if (parts.scheme not in ("http", "https") or not host or parts.username is not None
+            or parts.password is not None or parts.port not in (None, 80, 443)
+            or host.endswith((".localhost", ".local", ".internal", ".lan"))
+            or any(ord(c) < 33 or c == "\\" for c in address)):
+        raise ValueError("请输入公开的 HTTP 或 HTTPS 店铺网址")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            raise ValueError("请输入公开的店铺域名")
+    else:
+        if not ip.is_global:
+            raise ValueError("仅支持公网店铺地址")
+    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or "/", parts.query, ""))
+
+
+def retry_after(value, fallback):
+    try:
+        return max(1, int(value))
+    except (ValueError, TypeError):
+        try:
+            return max(1, int((parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()))
+        except (ValueError, TypeError, OverflowError):
+            return fallback
+
+
+class PublicFetch(HTTPRedirectHandler):
+    limit = 8 * 1024 * 1024
+
+    def __init__(self, cooldown, configure_cooldown):
+        super().__init__()
+        self.cooldown = cooldown
+        self.configure_cooldown = configure_cooldown
+        self.opener = build_opener(self)
+        self.last_access = {}
+        self.pointer_cache = {}
+
+    def check(self, url):
+        url = public_url(url)
+        host = urlsplit(url).hostname
+        until = self.cooldown(host)
+        if until > time.time():
+            raise RuntimeError(f"{host} 暂停请求至 {datetime.fromtimestamp(until):%m-%d %H:%M}")
+        addresses = socket.getaddrinfo(host, urlsplit(url).port or 443, type=socket.SOCK_STREAM)
+        if any(not ipaddress.ip_address(entry[4][0]).is_global for entry in addresses):
+            raise ValueError("店铺域名未解析到公网地址")
+        delay = self.last_access.get(host, 0) + 0.6 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        self.last_access[host] = time.monotonic()
+        return url
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.check(newurl)
+        if req.data and urlsplit(req.full_url).netloc != urlsplit(newurl).netloc:
+            raise ValueError("店铺接口跳转到其他域名，请更新店铺网址")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    def __call__(self, url, json_data=None):
+        pointer = json_data is None and url == "https://data.priceai.cc/latest.json"
+        if pointer and self.pointer_cache.get("valid_until", 0) > time.time():
+            return self.pointer_cache["response"]
+        url = self.check(url)
+        headers = {"User-Agent": "TeamPriceMonitor/1.0", "Accept": "application/json, text/html;q=0.9, */*;q=0.5"}
+        if pointer:
+            headers.update(self.pointer_cache.get("validators", {}))
+        data = None
+        if json_data is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            data = json.dumps(json_data, ensure_ascii=False).encode()
+        req = Request(url, data=data, headers=headers)
+        try:
+            with self.opener.open(req, timeout=12) as response:
+                body = response.read(self.limit + 1)
+                if len(body) > self.limit:
+                    raise ValueError("单页超过读取上限")
+                result = response.url, response.headers.get("Content-Type", ""), body
+                if pointer:
+                    control = response.headers.get("Cache-Control", "").lower()
+                    self.pointer_cache = {}
+                    if "no-store" not in control:
+                        ttl = re.search(r"(?:^|,)\s*max-age=(\d+)", control)
+                        age = response.headers.get("Age", "0")
+                        seconds = max(0, int(ttl[1]) - int(age)) if ttl and age.isdigit() else 0
+                        validators = {key: response.headers[header] for key, header in
+                                      (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified"))
+                                      if response.headers.get(header)}
+                        self.pointer_cache = {"validators": validators, "response": result,
+                                              "valid_until": time.time() + (0 if "no-cache" in control else seconds)}
+                return result
+        except HTTPError as error:
+            if pointer and error.code == 304 and "response" in self.pointer_cache:
+                error.close()
+                return self.pointer_cache["response"]
+            if error.code in (403, 429, 503):
+                host = urlsplit(error.url).hostname
+                duration = retry_after(error.headers.get("Retry-After"), 3600 if error.code == 429 else 900)
+                until = time.time() + duration
+                self.configure_cooldown(host, until)
+                raise RuntimeError(f"{host} 返回 HTTP {error.code}，暂停请求至 {datetime.fromtimestamp(until):%m-%d %H:%M}") from error
+            raise

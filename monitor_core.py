@@ -1,0 +1,566 @@
+"""Persist source-specific observations for a local desktop monitor."""
+import json
+import sqlite3
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from catalog_rules import pricing_window, tier_for
+import market_metrics
+from portable_shops import PortableShops
+from price_source import fetch_priceai
+from public_fetch import PublicFetch, public_url
+from shop_catalog import confirm_product, discover_shop, product_key
+from shop_import import canonical_shop, saved_merchants
+
+
+PRICEAI = "PriceAI"
+STORE = "店铺"
+BEIJING = timezone(timedelta(hours=8))
+STARTER_SHOPS = (
+    ("诺亚的AI小铺", "https://www.16688.com.cn/shop/S461375"),
+    ("牟利ai", "https://wzyp.cn/shop/2VWX76A4"),
+)
+
+
+def short_message(error):
+    return " ".join(str(error).split())[:500]
+
+
+def price_string(value):
+    try:
+        number = Decimal(str(value))
+        if number.is_finite() and 0 <= number <= 1_000_000_000:
+            return format(number.quantize(Decimal(".01")), "f")
+    except (InvalidOperation, ValueError):
+        pass
+    return ""
+
+
+def movement(old, price, currency):
+    if old is None:
+        return "首次记录"
+    if old["currency"] != currency or not (price and old["price"]):
+        return ""
+    delta = Decimal(price) - Decimal(old["price"])
+    return ("涨 " if delta > 0 else "降 ") + format(abs(delta), ".2f") if delta else "持平"
+
+
+def amounts(price, minimum, hours):
+    if not price:
+        return "", ""
+    total = Decimal(price) * Decimal(str(minimum or 1))
+    hourly = ""
+    if hours and hours > 0:
+        hourly = format((total / Decimal(str(hours))).quantize(Decimal(".01"), rounding=ROUND_HALF_UP), "f")
+    return format(total, ".2f"), hourly
+
+
+def identity(row):
+    return (product_key(row["url"]), str(row.get("variant") or ""), row["tier"])
+
+
+def same_title(left, right):
+    def normalize(text):
+        return "".join(unicodedata.normalize("NFKC", text).split()).casefold()
+    return normalize(left) == normalize(right)
+
+
+class Monitor:
+    def __init__(self, folder, fetch=None, starter_shops=STARTER_SHOPS, notifier=None, clock=None, shop_list=None):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.db = self.folder / "monitor.sqlite3"
+        self.latch = threading.Lock()
+        self.fetch = fetch or PublicFetch(self.cooldown, self.delay_host)
+        self.clock = clock or (lambda: datetime.now(BEIJING))
+        self.notifier = notifier
+        self.portable = PortableShops(shop_list)
+        with self.connect() as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS shops(
+                    url TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL,
+                    origin TEXT NOT NULL, seed TEXT NOT NULL, last_visit INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS sources(
+                    scope TEXT PRIMARY KEY, name TEXT, message TEXT, checked_at TEXT);
+                CREATE TABLE IF NOT EXISTS cooldown(host TEXT PRIMARY KEY, until REAL);
+                CREATE TABLE IF NOT EXISTS offers(
+                    id INTEGER PRIMARY KEY, scope TEXT, url TEXT, variant TEXT, tier INTEGER,
+                    title TEXT, price TEXT, currency TEXT, stock INTEGER, shop TEXT, source TEXT,
+                    checked_at TEXT, source_time TEXT, listed_at TEXT, source_stale INTEGER,
+                    seen INTEGER, change TEXT, min_qty REAL DEFAULT 1,
+                    UNIQUE(scope,url,variant,tier));
+                CREATE TABLE IF NOT EXISTS samples(
+                    offer_id INTEGER, checked_at TEXT, price TEXT, currency TEXT, stock INTEGER,
+                    UNIQUE(offer_id, checked_at));
+                CREATE INDEX IF NOT EXISTS by_sample_time ON samples(checked_at);
+                CREATE TABLE IF NOT EXISTS last_comparison(
+                    offer_id INTEGER PRIMARY KEY, total INTEGER, hourly INTEGER,
+                    reason TEXT, hourly_reason TEXT, checked_at TEXT);
+            """)
+            if "min_qty" not in {col[1] for col in db.execute("PRAGMA table_info(offers)")}:
+                db.execute("ALTER TABLE offers ADD COLUMN min_qty REAL DEFAULT 1")
+            old_columns = {col[1] for col in db.execute("PRAGMA table_info(samples)")}
+            for column in ("total_price", "hourly_price"):
+                if column not in old_columns:
+                    db.execute(f"ALTER TABLE samples ADD COLUMN {column} TEXT")
+            market_metrics.init_metrics(db)
+            for name, url in starter_shops:
+                db.execute("INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)",
+                           (url, name, "PriceAI 已知店铺", json.dumps({"name": name, "url": url})))
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.db, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def cooldown(self, host):
+        with self.connect() as db:
+            row = db.execute("SELECT until FROM cooldown WHERE host=?", (host,)).fetchone()
+            return row[0] if row else 0
+
+    def delay_host(self, host, until):
+        with self.connect() as db:
+            db.execute("INSERT INTO cooldown VALUES (?,?) ON CONFLICT(host) DO UPDATE SET until=max(until,excluded.until)",
+                       (host, until))
+
+    def _all_shops(self):
+        with self.connect() as db:
+            stored = {r["url"]: dict(r) for r in db.execute("SELECT * FROM shops")}
+        for r in stored.values():
+            r["seed"] = json.loads(r["seed"])
+        stored.update(self.portable.get())
+        return stored
+
+    def shops(self):
+        ordered = sorted(self._all_shops().values(), key=lambda r: (not r["enabled"],r["name"]))
+        return [{k: r[k] for k in ("url", "name", "enabled", "origin")} for r in ordered]
+
+    def set_shop(self, name, url, enabled=True):
+        url = public_url(url)
+        url = canonical_shop(url) or url.rstrip("/")
+        name = str(name).strip() or urlsplit(url).hostname
+        if url in self.portable.get():
+            self.toggle_shop(url, enabled)
+            return
+        with self.connect() as db:
+            old = db.execute("SELECT seed,enabled FROM shops WHERE url=?", (url,)).fetchone()
+            if old and old["enabled"] != int(enabled):
+                db.execute("UPDATE offers SET seen=0 WHERE scope=?", (url,))
+            seed = json.loads(old[0]) if old else {}
+            seed.update(url=url, name=name)
+            db.execute("""INSERT INTO shops(url,name,enabled,origin,seed) VALUES(?,?,?,'手动添加',?)
+                ON CONFLICT(url) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
+                seed=excluded.seed, origin=excluded.origin,last_visit=0""", (url, name, int(enabled), json.dumps(seed)))
+
+    def toggle_shop(self, url, enabled):
+        if url in self.portable.get():
+            self.portable.toggle(url, enabled)
+            return
+        with self.connect() as db:
+            db.execute("UPDATE shops SET enabled=?,last_visit=0 WHERE url=?", (int(enabled), url))
+            db.execute("UPDATE offers SET seen=0 WHERE scope=?", (url,))
+
+    def _seed(self, db, seed):
+        address = public_url(seed["url"])
+        url = canonical_shop(address) or address.rstrip("/")
+        name = seed.get("name") or urlsplit(url).hostname
+        previous = db.execute("SELECT name,origin,seed FROM shops WHERE url=?", (url,)).fetchone()
+        combined = json.loads(previous["seed"]) if previous else {}
+        if previous and previous["origin"] == "手动添加":
+            name = previous["name"]
+        combined.update({k: v for k, v in seed.items() if v})
+        combined.update(name=name, url=url)
+        db.execute("""INSERT INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,'PriceAI 发现',?)
+            ON CONFLICT(url) DO UPDATE SET name=excluded.name,seed=excluded.seed""",
+                   (url, name, json.dumps(combined, ensure_ascii=False)))
+
+    def import_shops(self, file_path):
+        entries = saved_merchants(file_path)
+        with self.connect() as db:
+            before = db.total_changes
+            for url, name in entries.items():
+                seed = {"name": name, "url": url}
+                db.execute("""INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed)
+                    VALUES(?,?,1,'网页导入',?)""", (url, name, json.dumps(seed, ensure_ascii=False)))
+            return db.total_changes - before
+
+    def statuses(self):
+        with self.connect() as db:
+            return [dict(r) for r in db.execute("SELECT name,message,checked_at FROM sources ORDER BY checked_at DESC,name")]
+
+    def _record(self, scope, name, rows, notes, seeds=(), failed=False, next_page=None, next_page_size=None,
+                observed=None, supplement=False):
+        moment = self.clock().astimezone(BEIJING).replace(microsecond=0)
+        checked = moment.strftime("%Y-%m-%d %H:%M:%S")
+        source = PRICEAI if scope == PRICEAI else STORE
+        count = 0
+        with self.connect() as db:
+            if not supplement:
+                db.execute("UPDATE offers SET seen=0 WHERE scope=?", (scope,))
+            for seed in seeds:
+                try:
+                    self._seed(db, seed)
+                except (ValueError, KeyError):
+                    continue
+            for row in rows:
+                title = str(row.get("title") or "").strip()
+                tier = tier_for(title, row.get("context") or "")
+                if not tier:
+                    continue
+                try:
+                    address = row.get("url") or ""
+                    url = public_url(address)
+                    if fragment := urlsplit(address).fragment:
+                        url += "#" + fragment
+                except ValueError:
+                    continue
+                shop = row.get("shop") or name
+                variant = str(row.get("variant") or "")
+                old = db.execute("SELECT * FROM offers WHERE scope=? AND url=? AND variant=? AND tier=?",
+                                 (scope, url, variant, tier)).fetchone()
+                stock = row.get("stock")
+                stock = int(stock) if type(stock) is bool else None
+                price = price_string(row.get("price"))
+                currency = str(row.get("currency") or "CNY")
+                min_qty = row.get("min_order_quantity") or 1
+                source_time = str(row.get("source_time") or "")
+                listed_at = str(row.get("listed_at") or "")
+                stale = int(bool(row.get("source_stale")))
+                identical_snapshot = (source == PRICEAI and source_time and old and
+                                      old["source_time"] == source_time and old["stock"] == stock and
+                                      old["price"] == price and old["currency"] == currency)
+                change = old["change"] if identical_snapshot else movement(old, price, currency)
+                db.execute("""INSERT INTO offers(scope,url,variant,tier,title,price,currency,stock,shop,source,
+                    checked_at,source_time,listed_at,source_stale,seen,change,min_qty)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+                    ON CONFLICT(scope,url,variant,tier) DO UPDATE SET title=excluded.title,price=excluded.price,
+                    currency=excluded.currency,stock=excluded.stock,shop=excluded.shop,checked_at=excluded.checked_at,
+                    source_time=excluded.source_time,listed_at=excluded.listed_at,source_stale=excluded.source_stale,
+                    seen=1,change=excluded.change,min_qty=excluded.min_qty""",
+                    (scope, url, variant, tier, title, price, currency, stock, shop, source, checked, source_time,
+                     listed_at, stale, change, min_qty))
+                offer_id = old["id"] if old else db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                if observed is not None and not stale:
+                    observed.append(dict(row, id=offer_id, tier=tier, url=url, variant=variant, title=title, shop=shop,
+                                         source=source, scope=scope, price=price, currency=currency,
+                                         stock=None if stock is None else bool(stock), min_qty=min_qty))
+                if not identical_snapshot and not stale:
+                    _, hours, _ = pricing_window(title, listed_at or None, moment)
+                    total, hourly = amounts(price, min_qty, hours)
+                    db.execute("""INSERT OR REPLACE INTO samples(offer_id,checked_at,price,currency,stock,
+                        total_price,hourly_price) VALUES (?,?,?,?,?,?,?)""",
+                               (offer_id, checked, price, currency, stock, total, hourly))
+                count += 1
+            prefix = "读取失败" if failed else f"读到 {len(rows)} 条商品，二／三车 {count} 条"
+            message = " · ".join([prefix] + [short_message(n) for n in notes if n])
+            if supplement:
+                previous = db.execute("SELECT message FROM sources WHERE scope=?", (scope,)).fetchone()
+                message = (previous[0] + " · " if previous else "") + f"另核实 {count} 条商品详情"
+            db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)", (scope, name, message, checked))
+            if source == STORE and not supplement:
+                db.execute("UPDATE shops SET last_visit=? WHERE url=?", (int(time.time()), scope))
+                if next_page is not None:
+                    current = db.execute("SELECT seed FROM shops WHERE url=?", (scope,)).fetchone()
+                    if current:
+                        stored = json.loads(current[0])
+                        stored["next_page"] = next_page
+                        if next_page_size:
+                            stored["next_page_size"] = next_page_size
+                        db.execute("UPDATE shops SET seed=? WHERE url=?", (json.dumps(stored), scope))
+        return message
+
+    def _resolved_shop(self, seed, rows):
+        """A platform product link can reveal the same merchant as a stored shop link."""
+        old_url = seed["url"]
+        urls = {canonical_shop(r.get("shop_url") or "") for r in rows}
+        if len(urls) != 1:
+            return old_url
+        canonical = urls.pop()
+        if not canonical or canonical == old_url:
+            return old_url
+        with self.connect() as db:
+            old = db.execute("SELECT * FROM shops WHERE url=?", (old_url,)).fetchone()
+            if not old:
+                return canonical
+            entry = json.loads(old["seed"])
+            entry.update(url=canonical, product_url=old_url)
+            db.execute("""INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed)
+                VALUES(?,?,?,?,?)""", (canonical, old["name"], old["enabled"], old["origin"], json.dumps(entry)))
+            db.execute("DELETE FROM shops WHERE url=?", (old_url,))
+            db.execute("DELETE FROM sources WHERE scope=?", (old_url,))
+        return canonical
+
+    def _confirm_missing(self, quotes, seeds, scanned_products, observed, fetch):
+        """Confirm ranked items that the current merchant catalogue pages did not contain."""
+        shops = self.shops()
+        known = {s["url"]: s for s in shops}
+        paused = {s["url"] for s in shops if not s["enabled"]}
+        by_product = {product_key(s["product_url"]): s.get("url", "") for s in seeds if s.get("product_url")}
+        by_name = {}
+        for shop in shops:
+            by_name.setdefault(shop["name"], set()).add(shop["url"])
+        extra = {}
+        notes = []
+        checked = set(scanned_products)
+        for q in quotes:
+            tier = tier_for(q.get("title"), q.get("context"))
+            if not tier or q.get("source_stale") or not q.get("url"):
+                continue
+            key = product_key(q["url"])
+            sku = (key, str(q.get("variant") or ""))
+            if sku in checked:
+                continue
+            targets = by_name.get(q.get("shop"), set())
+            expected = by_product.get(key) or (next(iter(targets)) if len(targets) == 1 else "")
+            if expected in paused or (not expected and targets & paused):
+                continue
+            checked.add(sku)
+            try:
+                row, note = confirm_product(dict(q, shop_url=expected or q.get("shop_url")), fetch)
+            except (OSError, ValueError, RuntimeError) as error:
+                row, note = None, short_message(error)
+            if row is None:
+                if note:
+                    notes.append(f"{q.get('shop') or '商品'}：{note}")
+                continue
+            if str(row.get("variant") or "") != sku[1]:
+                notes.append("店铺详情未确认同一规格")
+                continue
+            url = row.get("shop_url") or expected
+            scope = (canonical_shop(url) or url.rstrip("/")) if url else ""
+            # An unlabelled single-product site can still be checked by its full URL.
+            scope = scope or row["url"]
+            if scope in paused:
+                continue
+            if scope not in known:
+                with self.connect() as db:
+                    self._seed(db, {"url": scope, "name": row.get("shop") or q.get("shop"),
+                                    "product_url": row["url"]})
+            extra.setdefault(scope, []).append(row)
+        for scope, rows in extra.items():
+            self._record(scope, known.get(scope, {}).get("name") or rows[0].get("shop") or scope,
+                         rows, [], observed=observed, supplement=True)
+        return notes
+
+    @staticmethod
+    def _qualified(observed, now, decisions=None):
+        grouped = {}
+        if decisions is None:
+            decisions = {}
+        for r in observed:
+            grouped.setdefault(identity(r), {}).setdefault(r["source"], []).append(r)
+            reason = "本轮未获原店库存确认" if r["source"] == PRICEAI else "同商品已按原店核实结果比价"
+            decisions[r["id"]] = (False, False, reason, reason)
+        for key, sources in grouped.items():
+            stores = sources.get(STORE, [])
+            if not stores:
+                continue
+            confirmed = [r for r in stores if r["stock"] is not None]
+            if confirmed:
+                stores = confirmed
+            direct = stores[0]
+            if any((r["stock"], r["price"], r["currency"], r["min_qty"], r["title"]) !=
+                   (direct["stock"], direct["price"], direct["currency"], direct["min_qty"], direct["title"])
+                   for r in stores[1:]):
+                for r in stores:
+                    decisions[r["id"]] = (False, False, "原店同规格数据冲突", "原店同规格数据冲突")
+                continue
+            effective = direct
+            if not direct["price"]:
+                match = next((p for p in sources.get(PRICEAI, []) if p["price"] and p["stock"] is True
+                              and same_title(direct["title"], p["title"])), None)
+                if match:
+                    effective = match
+            status, hours, deadline = pricing_window(direct["title"], direct.get("listed_at"), now)
+            total, hourly = amounts(effective["price"], direct["min_qty"], hours)
+            for q in sources.get(PRICEAI, []):
+                reason = "同款已采用原店标价" if direct["price"] else "原店未确认同款的有效聚合报价"
+                if direct["stock"] is False:
+                    reason = "原店已确认缺货"
+                decisions[q["id"]] = (False, False, reason, reason)
+            if direct["stock"] is not True:
+                reason = "原店已确认缺货" if direct["stock"] is False else "原店库存未知"
+            elif status == "已到期":
+                reason = "商品已到期"
+            elif not total:
+                reason = "缺少明确的起购总价"
+            elif effective["currency"].upper() not in ("CNY", "RMB"):
+                reason = "非人民币报价"
+            else:
+                reason = ""
+            total_ok = not reason
+            hourly_ok = total_ok and bool(hourly) and not status
+            total_reason = reason or ("原店有货，计入总价；到期待核" if status else "原店有货，参与总价比较")
+            hourly_reason = (reason or ("参与小时价比较" if hourly_ok else
+                                        ("到期待核，无法计算剩余小时" if status else "没有明确可用时长")))
+            decisions[effective["id"]] = (total_ok, hourly_ok, total_reason, hourly_reason)
+            yield dict(effective, key=json.dumps(key, ensure_ascii=False), stock=direct["stock"],
+                       eligible=total_ok and not status, total_eligible=total_ok, qualifier=status if total_ok else "",
+                       total_price=total, hourly_price=hourly, deadline=deadline)
+
+    def refresh(self, report=lambda _: None):
+        if not self.latch.acquire(blocking=False):
+            return
+        lockfile = None
+        try:
+            # The lock is released by Windows even after an abnormal process exit.
+            import msvcrt
+            lockfile = (self.folder / "refresh.lock").open("a+b")
+            lockfile.seek(0)
+            try:
+                msvcrt.locking(lockfile.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                report("另一个窗口正在采样，本轮跳过")
+                return
+            observed = []
+            scanned_products = set()
+            deadline = time.monotonic() + 90
+            def bounded_fetch(*args, **kwargs):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("本轮目录读取时间已用完，下轮继续")
+                return self.fetch(*args, **kwargs)
+            report("正在读取 PriceAI 官方快照")
+            aggregate_failed = False
+            try:
+                quotes, seeds, agg_notes = fetch_priceai(bounded_fetch, cache_path=self.folder / "team-cache.json")
+                configured = self.portable.get()
+                with self.connect() as db:
+                    for seed in seeds:
+                        try:
+                            if (canonical_shop(seed["url"]) or seed["url"]) not in configured:
+                                self._seed(db, seed)
+                        except (KeyError, ValueError):
+                            continue
+            except Exception as error:
+                quotes, seeds, agg_notes = [], [], [error]
+                aggregate_failed = True
+            active = sorted((s for s in self._all_shops().values() if s["enabled"]),
+                            key=lambda s: (s["last_visit"], s["origin"] != "常用清单", s["url"]))
+            visited = set()
+            deferred = []
+            for index, shop in enumerate(active, 1):
+                if time.monotonic() >= deadline:
+                    deferred = [s["url"] for s in active[index - 1:] if s["url"] not in visited]
+                    break
+                current = self._all_shops().get(shop["url"])
+                if not current or not current["enabled"] or shop["url"] in visited:
+                    continue
+                report(f"正在读取店铺 {index}/{len(active)} · {shop['name']}")
+                seed = dict(shop["seed"])
+                try:
+                    rows, notes = discover_shop(seed, bounded_fetch)
+                    scope = self._resolved_shop(seed, rows)
+                    if scope not in visited:
+                        merchant = self._all_shops().get(scope)
+                        if merchant and merchant["enabled"]:
+                            if scope != shop["url"]:
+                                for item in rows:
+                                    item["shop"] = merchant["name"]
+                            self._record(scope, merchant["name"], rows, notes, next_page=seed.get("next_page"),
+                                         next_page_size=seed.get("next_page_size"), observed=observed)
+                            scanned_products.update((product_key(r["url"]), str(r.get("variant") or ""))
+                                                    for r in rows if r.get("url") and r.get("stock") is not None)
+                            visited.add(scope)
+                except Exception as error:
+                    self._record(shop["url"], shop["name"], [], [error], failed=True)
+                if shop["origin"] == "常用清单":
+                    self.portable.update_progress(shop["url"],seed.get("next_page"),seed.get("next_page_size"),int(time.time()))
+            with self.connect() as db:
+                db.executemany("UPDATE offers SET seen=0 WHERE scope=?", [(s,) for s in deferred])
+            agg_notes = list(agg_notes)
+            if time.monotonic() < deadline:
+                agg_notes.extend(self._confirm_missing(quotes, seeds, scanned_products, observed, bounded_fetch))
+            if deferred:
+                agg_notes.append(f"本轮剩余 {len(deferred)} 家店铺，下一轮优先读取")
+            catalog = {identity(r): r for r in observed}
+            for q in quotes:
+                match = catalog.get(identity(dict(q, tier=tier_for(q.get("title"), q.get("context"))))) if q.get("url") else None
+                if match and same_title(match["title"], q["title"]):
+                    if match.get("listed_at"):
+                        q["listed_at"] = match["listed_at"]
+                    q["min_order_quantity"] = match["min_qty"]
+            report(self._record(PRICEAI, PRICEAI, quotes, agg_notes, failed=aggregate_failed, observed=observed))
+            now = self.clock().astimezone(BEIJING)
+            cutoff = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+            paused = {s["url"] for s in self.shops() if not s["enabled"]}
+            with self.connect() as db:
+                rows = [r for r in observed if r["scope"] not in paused]
+                decisions = {}
+                market_metrics.finish_round(db, list(self._qualified(rows, now, decisions)), now)
+                db.execute("DELETE FROM last_comparison")
+                db.executemany("INSERT INTO last_comparison VALUES(?,?,?,?,?,?)",
+                    [(offer_id, *result, now.strftime("%Y-%m-%d %H:%M:%S")) for offer_id,result in decisions.items()])
+                db.execute("DELETE FROM samples WHERE checked_at<?", (cutoff,))
+                db.execute("DELETE FROM offers WHERE checked_at<?", (cutoff,))
+            if self.notifier:
+                market_metrics.deliver_pending(self.connect, self.notifier, self.clock)
+            report("本轮结束，可查看各来源的采样状态")
+        finally:
+            if lockfile:
+                lockfile.close()
+            self.latch.release()
+
+    def trend(self, tier, metric):
+        with self.connect() as db:
+            return market_metrics.trend(db, tier, metric, self.clock())
+
+    def alerts(self, tier=None):
+        with self.connect() as db:
+            return market_metrics.alerts(db, tier, self.clock())
+
+    def latest(self):
+        now = self.clock().astimezone(BEIJING)
+        cutoff = (now - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        configured = self.portable.get()
+        with self.connect() as db:
+            rows = [dict(r) for r in db.execute("""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
+                c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
+                FROM offers o LEFT JOIN shops s ON o.scope=s.url LEFT JOIN last_comparison c ON c.offer_id=o.id
+                ORDER BY o.seen DESC, o.checked_at DESC, o.tier, o.shop, o.title""")]
+        for r in rows:
+            if r["scope"] in configured:
+                r["enabled"] = configured[r["scope"]]["enabled"]
+            expiry, hours, _ = pricing_window(r["title"], r["listed_at"] or None, now)
+            r["total_price"], r["hourly_price"] = amounts(r["price"], r["min_qty"], hours)
+            if r["enabled"] == 0:
+                status = "店铺已暂停"
+            elif not r["seen"]:
+                status = "本轮未核实"
+            elif r["source_stale"] or r["checked_at"] < cutoff:
+                status = "上次记录"
+            else:
+                status = ""
+            if status or r["trend_total"] is None:
+                r["trend_total"] = r["trend_hourly"] = False
+                r["trend_reason"] = r["trend_hourly_reason"] = status or "最近完成的一轮尚无此报价的核实记录"
+            else:
+                r["trend_total"] = bool(r["trend_total"])
+                r["trend_hourly"] = bool(r["trend_hourly"])
+            r["stock"] = None if status or r["stock"] is None else bool(r["stock"])
+            base = status or ("聚合报价" if r["source"] == PRICEAI else "店内标价")
+            minimum = f"单价 {r['price']} · {r['min_qty']:g} 件起购" if r["min_qty"] and r["min_qty"] > 1 else ""
+            r["status"] = " · ".join(filter(None, (base, expiry, minimum)))
+            if expiry == "已到期":
+                r["stock"] = None
+        return rows
+
+    def history(self, row):
+        with self.connect() as db:
+            records = [dict(r) for r in db.execute(
+                """SELECT checked_at,price,currency,stock,total_price,hourly_price FROM samples
+                   WHERE offer_id=? ORDER BY checked_at DESC""", (row["id"],))]
+        for r in records:
+            r["stock"] = None if r["stock"] is None else bool(r["stock"])
+        return records

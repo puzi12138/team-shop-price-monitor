@@ -1,0 +1,40 @@
+# 二车三车价格监控
+
+在 Windows 桌面上每两分钟查看 ChatGPT Team 二车和三车的价格。程序从 PriceAI 发现店铺，也直接读取店铺目录，因此店铺刚上架、还没有进入聚合榜单的商品也能参与比价。
+
+**下载使用**　从 [GitHub Releases](../../releases/latest) 下载 Windows x64 压缩包，完整解压，双击 **二车三车价格监控.exe**。包内自带 Python。窗口打开后会自动采样，可在「采样状态」查看各店进度。运行需要 64 位 Windows 和 .NET Framework 4.x。
+
+## 报价、趋势与提醒
+
+- **分车次看最低价。** 在「趋势图」选择二车或三车，可切换最低总价和最低每小时估价，查看当天或近 14 天。有货但截止日期待核的商品可参与总价比较，以橙点显示。点「查看报价」可查每条的入图情况和原因。
+- **看实际起购成本。** 总价按单件价乘最低起购量计算。小时估价按总价除以剩余可用小时计算，只标质保时长的商品小时价留空。历史点使用采样当时的剩余时间。
+- **低于 15 元时提醒。** 本轮在原店确认有货、有效的人民币报价才参与统计。同款同规格优先采用店内价。持续有货且价格相同只提醒一次，降价或确认缺货后补货可再次提醒。点击 Windows 通知可打开商品。
+- **添加自己的店铺。** 在「店铺」粘贴店铺地址，导入浏览器保存的 PriceAI 报价页，或在启动器旁保存个人的 `常用店铺.json`。程序从多个 ChatGPT 相关公开榜单发现商家。16688 读取整店目录，链动和云猫每次最多读 12 页，随后续读。
+
+监控在窗口打开期间运行。店铺、历史和缓存保存在 `%LOCALAPPDATA%\TeamShopPriceMonitor`。升级时先关闭上一版，将新版解压到另一个文件夹即可沿用本地记录。更多操作见[使用说明](./使用说明.txt)。
+
+## 从源码运行
+
+在 Windows 上安装含 Tk 的 64 位 Python 3.12，在仓库根目录打开 PowerShell，运行
+
+```powershell
+py -3.12 main.py
+```
+
+运行离线测试
+
+```powershell
+py -3.12 -m unittest discover -s . -p "qa*.py"
+```
+
+## 构建 Windows 便携包
+
+构建脚本从本机 64 位 CPython 3.12 复制所需运行时，并使用系统 .NET Framework 的 C# 编译器生成启动器。选择一个尚未存在的输出目录。以下命令在仓库根目录执行。
+
+```powershell
+py -3.12 build_portable.py --destination dist-win64 main.py catalog_rules.py market_metrics.py monitor_core.py monitor_ui.py portable_shops.py price_source.py public_fetch.py shop_catalog.py shop_import.py trend_view.py windows_alerts.py
+Copy-Item -LiteralPath '使用说明.txt' -Destination 'dist-win64'
+Compress-Archive -Path 'dist-win64/*' -DestinationPath 'TeamShopPriceMonitor-Windows-x64.zip'
+```
+
+便携包的 `runtime` 目录中附有 Python、Tcl 和 Tk 的许可说明。PriceAI 聚合数据使用其[官方公开快照](https://github.com/dimthink/PriceAI/blob/main/public/price-radar-api.md)，店铺的实际标价、库存和截止时间取决于原店。
