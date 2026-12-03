@@ -90,6 +90,25 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertIn("17:48", self.view.summary[2][1].get())
         self.assertIn("17:46", self.view.summary[3][1].get())
 
+    def test_five_minute_series_keeps_legacy_spacing_and_breaks_at_missing_samples(self):
+        first = dict(quote(2, 8, 12), bucket=BASE + 8 * 60 + 1, cadence_seconds=chart.REFRESH_SECONDS)
+        points = [quote(2, minute, 14) for minute in (0, 2, 6, 8)]
+        points.extend([first, *(dict(quote(2, minute, 14), cadence_seconds=chart.REFRESH_SECONDS)
+                                for minute in (10, 15, 25, 30))])
+        self.rows[(2, "total")] = points
+        self.rows[(3, "total")] = [dict(quote(3, minute, 16), cadence_seconds=chart.REFRESH_SECONDS)
+                                   for minute in (10, 20, 25)]
+        self.view.reload()
+
+        def line_x(tier):
+            return [self.canvas.coords(line)[::2] for line in self.canvas.find_withtag(f"series-{tier}")]
+
+        self.assertEqual(line_x(2), [
+            [self.view._x(BASE + offset) for offset in offsets]
+            for offsets in ((0, 120), (360, 480), (481, 600, 900), (1500, 1800))
+        ])
+        self.assertEqual(line_x(3), [[self.view._x(BASE + offset) for offset in (1200, 1500)]])
+
     def test_hover_shows_both_and_marks_missing_record(self):
         self.view._hover(self.event(2, 15))
         for tier, name in ((2, "二车"), (3, "三车")):

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import monitor_core
+from market_metrics import LEGACY_BUCKET_SECONDS, REFRESH_SECONDS
 
 
 SHOP = "https://www.16688.com.cn/shop/S101"
@@ -168,8 +169,8 @@ class MonitorFeatureAcceptance(unittest.TestCase):
         self.assertEqual(Decimal(str(get(monitor, "G1001")["hourly_price"])), Decimal("6"))
 
         self.fixture.store_rows = [row for row in self.fixture.store_rows if row["url"] != PRODUCTS + "G1005"]
-        self.fixture.refresh(monitor, 2)
-        self.check_points(monitor, 3, "total", [(0, 3, "G1005"), (2, 15, "G1003")])
+        self.fixture.refresh(monitor, 5)
+        self.check_points(monitor, 3, "total", [(0, 3, "G1005"), (5, 15, "G1003")])
         last_seen = get(monitor, "G1005")
         self.check_participation(last_seen, False, False)
         self.assertIs(last_seen["stock"], None)
@@ -248,18 +249,18 @@ class MonitorFeatureAcceptance(unittest.TestCase):
         self.assertEqual(Decimal(str(monitor.history(first)[0]["hourly_price"])), Decimal("6"))
 
         self.fixture.store_rows = []
-        self.fixture.refresh(monitor, 2)
+        self.fixture.refresh(monitor, 5)
         self.fixture.store_rows = [item("G3001", 12, title="5x Team 二车 2026-12-03 13:00踢")]
-        self.fixture.refresh(monitor, 4)
-        self.check_points(monitor, 2, "total", [(0, 12, "G3001"), (4, 12, "G3001")])
-        self.check_points(monitor, 2, "hourly", [(0, 6, "G3001"), (4, "6.21", "G3001")])
+        self.fixture.refresh(monitor, 10)
+        self.check_points(monitor, 2, "total", [(0, 12, "G3001"), (10, 12, "G3001")])
+        self.check_points(monitor, 2, "hourly", [(0, 6, "G3001"), (10, "6.55", "G3001")])
 
         self.fixture.refresh(monitor, 60)
         latest = self.fixture.latest(monitor, "G3001")
         self.assertEqual(Decimal(str(latest["hourly_price"])), Decimal("12"))
         history = monitor.history(latest)
         self.assertEqual([Decimal(str(row["hourly_price"])) for row in history],
-                         [Decimal("12"), Decimal("6.21"), Decimal("6")])
+                         [Decimal("12"), Decimal("6.55"), Decimal("6")])
         self.assertEqual(len(self.fixture.notifications), 1)
 
     def test_original_detail_verification_and_alternate_product_link(self):
@@ -337,6 +338,7 @@ class MonitorFeatureAcceptance(unittest.TestCase):
         self.assertEqual(Decimal(str(monitor.history(old)[0]["price"])), Decimal("12"))
 
     def test_upgrade_existing_trend_adds_empty_qualifier_for_verified_points(self):
+        bucket = int(EPOCH.timestamp())
         with closing(sqlite3.connect(self.path / "monitor.sqlite3")) as db, db:
             db.execute("""
                 CREATE TABLE market_minimums(
@@ -344,14 +346,27 @@ class MonitorFeatureAcceptance(unittest.TestCase):
                     title TEXT NOT NULL, shop TEXT NOT NULL, source TEXT NOT NULL, url TEXT NOT NULL,
                     observed_at REAL NOT NULL, PRIMARY KEY(tier,metric,bucket))
             """)
-            bucket = int((EPOCH - timedelta(minutes=2)).timestamp())
             db.execute("""INSERT INTO market_minimums VALUES
                 (2,'total',?,'12.00','5x Team 二车','测试店铺','店铺',?,?)
             """, (bucket, PRODUCTS + "G4002", bucket))
         monitor = self.fixture.build()
-        self.check_points(monitor, 2, "total", [(-2, 12, "G4002")])
-        self.assertEqual(monitor.trend(2, "total")[0]["qualifier"], "")
+        self.check_points(monitor, 2, "total", [(0, 12, "G4002")])
+        legacy, = monitor.trend(2, "total")
+        self.assertEqual(legacy["cadence_seconds"], LEGACY_BUCKET_SECONDS)
+        self.assertEqual(legacy["qualifier"], "")
         self.assertEqual(monitor.alerts(), [])
+
+        self.fixture.store_rows = [item("G4002", 11)]
+        self.fixture.refresh(monitor, 1)
+        monitor = self.fixture.build()
+        self.fixture.refresh(monitor, 2)
+        self.fixture.refresh(monitor, 5)
+        points = monitor.trend(2, "total")
+        self.assertEqual([(p["bucket"], p["value"], p["cadence_seconds"]) for p in points], [
+            (bucket, "12.00", LEGACY_BUCKET_SECONDS),
+            (bucket + 1, "11.00", REFRESH_SECONDS),
+            (bucket + REFRESH_SECONDS, "11.00", REFRESH_SECONDS),
+        ])
 
 
 if __name__ == "__main__":

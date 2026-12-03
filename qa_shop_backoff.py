@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from public_fetch import CATALOG_PAUSE_SECONDS, PublicFetch
+from public_fetch import CATALOG_PAUSE_SECONDS, LDXP_REQUEST_INTERVAL, PublicFetch
 
 
 CATALOGUE = "https://wzyp.cn/shopApi/Shop/goodsList"
@@ -51,6 +51,18 @@ class CatalogBackoffTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.fetch(CATALOGUE, {"token": "first"})
         self.assertEqual(self.paused, {"wzyp.cn": self.now + 300})
+
+    def test_chain_spacing_shared_across_storefronts_and_separate_from_other_hosts(self):
+        def elapse(seconds):
+            self.now += seconds
+
+        with patch('public_fetch.time.sleep', side_effect=elapse) as wait:
+            self.fetch.check(CATALOGUE)
+            self.fetch.check(OTHER_STORE)
+            wait.assert_not_called()
+            self.fetch.check('https://www.wzyp.cn/shop/example')
+            wait.assert_called_once_with(LDXP_REQUEST_INTERVAL)
+            self.assertEqual(self.now, 1_800_000_000.0 + LDXP_REQUEST_INTERVAL)
 
     def test_ordinary_html_keeps_existing_behavior(self):
         for url, data, headers in (

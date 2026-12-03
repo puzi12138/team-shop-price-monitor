@@ -10,10 +10,10 @@ from tkinter import filedialog, font, messagebox, ttk
 from urllib.parse import urlsplit
 import webbrowser
 
+from market_metrics import REFRESH_SECONDS
 from trend_view import TrendView
 
 
-REFRESH_SECONDS = 120
 BEIJING = timezone(timedelta(hours=8))
 BACKGROUND = "#eef2f5"
 SURFACE = "#ffffff"
@@ -309,7 +309,7 @@ class DesktopMonitor:
         ttk.Label(header, text="二车三车价格监控", style="Title.TLabel").grid(row=0, column=0, rowspan=2, sticky="w")
         ttk.Label(header, textvariable=self.next_refresh, style="CardMuted.TLabel").grid(
             row=1, column=1, sticky="w", padx=(0, self._px(13)))
-        ttk.Checkbutton(header, text="每 2 分钟刷新", variable=self.automatic).grid(
+        ttk.Checkbutton(header, text=f"每 {REFRESH_SECONDS // 60} 分钟刷新", variable=self.automatic).grid(
             row=0, column=1, sticky="w", padx=(0, self._px(13)))
         self.refresh_button = ttk.Button(header, text="立即刷新", command=self._start_refresh,
                                          style="Accent.TButton", width=11)

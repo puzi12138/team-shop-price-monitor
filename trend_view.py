@@ -1,4 +1,4 @@
-"""Compare second- and third-car minima on the same two-minute time axis."""
+"""Compare second- and third-car minima on a shared time axis."""
 
 from bisect import bisect_left, bisect_right
 from datetime import datetime, time, timedelta, timezone
@@ -7,9 +7,11 @@ from math import ceil, floor, hypot, isfinite, log10
 import tkinter as tk
 from tkinter import font, ttk
 
+from market_metrics import LEGACY_BUCKET_SECONDS, REFRESH_SECONDS
+
 
 BEIJING = timezone(timedelta(hours=8))
-BUCKET_SECONDS = 120
+MIN_VIEW_SECONDS = 12 * 60
 DAY_SECONDS = 24 * 60 * 60
 BEIJING_OFFSET = 8 * 60 * 60
 TIME_STEPS = (120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600,
@@ -77,12 +79,20 @@ def _observations(rows, start, end):
 def _continuous(points):
     segment = []
     for point in points:
-        if segment and point[0] - segment[-1][0] != BUCKET_SECONDS:
+        if segment and not _adjacent(segment[-1], point):
             yield segment
             segment = []
         segment.append(point)
     if segment:
         yield segment
+
+
+def _adjacent(previous, point):
+    width = point[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
+    previous_width = previous[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
+    start = point[0] // width * width
+    previous_end = (previous[0] // previous_width + 1) * previous_width
+    return start == previous_end
 
 
 def _row_time(point):
@@ -216,11 +226,12 @@ class TrendView(ttk.Frame):
         metric = self._metric()
         now = datetime.now(BEIJING)
         midnight = datetime.combine(now.date(), time.min, tzinfo=BEIJING).timestamp()
-        now_bucket = int(now.timestamp()) // BUCKET_SECONDS * BUCKET_SECONDS
+        now_timestamp = now.timestamp()
+        now_bucket = int(now_timestamp) // REFRESH_SECONDS * REFRESH_SECONDS
         today = self.period.get() == TODAY_LABEL
-        earliest = now_bucket - 14 * DAY_SECONDS
+        earliest = now_timestamp - 14 * DAY_SECONDS - REFRESH_SECONDS
         start = midnight if today else earliest
-        end = midnight + DAY_SECONDS if today else now_bucket + BUCKET_SECONDS
+        end = midnight + DAY_SECONDS if today else now_bucket + REFRESH_SECONDS
         selection = (metric, today, now.date() if today else None)
         old_view, old_selection = self.visible_range, self.selection
         unzoomed = self.visible_range == self.full_range
@@ -228,7 +239,7 @@ class TrendView(ttk.Frame):
         self.errors.clear()
         for tier in SERIES:
             try:
-                self.series_data[tier] = _observations(self.query(tier, metric), start, now_bucket)
+                self.series_data[tier] = _observations(self.query(tier, metric), start, now_timestamp + 1)
             except Exception:
                 self.series_data[tier] = {}
                 self.errors.add(tier)
@@ -321,7 +332,7 @@ class TrendView(ttk.Frame):
         self.caption.set(caption)
         view_width = end - start
         full_width = self.full_range[1] - self.full_range[0]
-        self.zoom_in_button.configure(state="normal" if view_width > BUCKET_SECONDS * 6 else "disabled")
+        self.zoom_in_button.configure(state="normal" if view_width > MIN_VIEW_SECONDS else "disabled")
         self.zoom_out_button.configure(state="normal" if view_width < full_width else "disabled")
         self.reset_button.configure(state="normal" if self.visible_range != self.full_range else "disabled")
 
@@ -409,7 +420,7 @@ class TrendView(ttk.Frame):
         left, _, right, _ = self.plot_bounds
         fraction = .5 if pointer is None else min(1, max(0, (pointer - left) / (right - left)))
         span = end - start
-        minimum = BUCKET_SECONDS * 6
+        minimum = MIN_VIEW_SECONDS
         width = min(self.full_range[1] - self.full_range[0], max(minimum, span * factor))
         new_start = start + (span - width) * fraction
         self.visible_range = self._bounded(new_start, new_start + width)
@@ -468,7 +479,7 @@ class TrendView(ttk.Frame):
         for tier, style in SERIES.items():
             point = self.series_data[tier].get(bucket)
             if not point:
-                rows.append((f"{style['label']}  ·  这两分钟暂无记录", MUTED, self.axis_font, f"hover-tier-{tier}"))
+                rows.append((f"{style['label']}  ·  这段时间暂无记录", MUTED, self.axis_font, f"hover-tier-{tier}"))
                 continue
             _, price, row = point
             status = f" · {PENDING_LABEL}" if _pending(point) else ""

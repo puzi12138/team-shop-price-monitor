@@ -1,11 +1,12 @@
-"""Persist two-minute price minima and confirmed low-price notifications."""
+"""Persist price minima and confirmed low-price notifications."""
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 
 BEIJING = timezone(timedelta(hours=8))
-BUCKET_SECONDS = 120
+REFRESH_SECONDS = 5 * 60
+LEGACY_BUCKET_SECONDS = 2 * 60
 HISTORY_SECONDS = 14 * 24 * 60 * 60
 ALERT_SECONDS = 20 * 60
 CLAIM_SECONDS = 60
@@ -17,12 +18,16 @@ def init_metrics(db):
     db.execute("""CREATE TABLE IF NOT EXISTS market_round(
         id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, observed_at REAL)""")
     db.execute("INSERT OR IGNORE INTO market_round VALUES(1,0,NULL)")
-    db.execute("""CREATE TABLE IF NOT EXISTS market_minimums(
+    db.execute(f"""CREATE TABLE IF NOT EXISTS market_minimums(
         tier INTEGER NOT NULL, metric TEXT NOT NULL, bucket INTEGER NOT NULL, value TEXT NOT NULL,
         title TEXT NOT NULL, shop TEXT NOT NULL, source TEXT NOT NULL, url TEXT NOT NULL,
-        observed_at REAL NOT NULL, qualifier TEXT NOT NULL DEFAULT '', PRIMARY KEY(tier,metric,bucket))""")
-    if "qualifier" not in {column[1] for column in db.execute("PRAGMA table_info(market_minimums)")}:
+        observed_at REAL NOT NULL, qualifier TEXT NOT NULL DEFAULT '',
+        cadence_seconds INTEGER NOT NULL DEFAULT {LEGACY_BUCKET_SECONDS}, PRIMARY KEY(tier,metric,bucket))""")
+    minimum_columns = {column[1] for column in db.execute("PRAGMA table_info(market_minimums)")}
+    if "qualifier" not in minimum_columns:
         db.execute("ALTER TABLE market_minimums ADD COLUMN qualifier TEXT NOT NULL DEFAULT ''")
+    if "cadence_seconds" not in minimum_columns:
+        db.execute(f"ALTER TABLE market_minimums ADD COLUMN cadence_seconds INTEGER NOT NULL DEFAULT {LEGACY_BUCKET_SECONDS}")
     db.execute("CREATE INDEX IF NOT EXISTS market_minimum_time ON market_minimums(observed_at)")
     db.execute("""CREATE TABLE IF NOT EXISTS market_alert_state(
         product_key TEXT PRIMARY KEY, in_stock INTEGER NOT NULL, price TEXT)""")
@@ -106,6 +111,16 @@ def _record_available(db, row, total, revision, timestamp, expiry):
         (key, row["tier"], price, *_metadata(row), reason, timestamp, expiry, revision))
 
 
+def _minimum_bucket(db, timestamp):
+    start = int(timestamp) // REFRESH_SECONDS * REFRESH_SECONDS
+    # After an upgrade, the first five-minute interval can contain legacy points.
+    # Place the new point after that history so it cannot replace an older minimum.
+    previous = db.execute("""SELECT MAX(bucket) FROM market_minimums
+        WHERE cadence_seconds=? AND bucket>=? AND bucket<?""",
+        (LEGACY_BUCKET_SECONDS, start, start + REFRESH_SECONDS)).fetchone()[0]
+    return start if previous is None else previous + 1
+
+
 def finish_round(db, rows, now):
     """Record one completed refresh in the caller's database transaction."""
     timestamp = now.timestamp()
@@ -114,7 +129,7 @@ def finish_round(db, rows, now):
     if not updated:
         return
     revision = db.execute("SELECT revision FROM market_round WHERE id=1").fetchone()[0]
-    bucket = int(timestamp) // BUCKET_SECONDS * BUCKET_SECONDS
+    bucket = _minimum_bucket(db, timestamp)
     cutoff = timestamp - HISTORY_SECONDS
     db.execute("DELETE FROM market_minimums WHERE observed_at<?", (cutoff,))
     db.execute("DELETE FROM market_alerts WHERE event_at<?", (cutoff,))
@@ -160,9 +175,9 @@ def finish_round(db, rows, now):
                          (tier, metric, bucket)).fetchone()
         if old is None or rank < (Decimal(old["value"]), bool(old["qualifier"])):
             db.execute("""INSERT OR REPLACE INTO market_minimums
-                (tier,metric,bucket,value,title,shop,source,url,observed_at,qualifier)
-                VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (tier, metric, bucket, format(rank[0], ".2f"), *_metadata(row), timestamp, qualifier))
+                (tier,metric,bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (tier, metric, bucket, format(rank[0], ".2f"), *_metadata(row), timestamp, qualifier, REFRESH_SECONDS))
 
 
 def trend(db, tier, metric, now):
@@ -170,7 +185,7 @@ def trend(db, tier, metric, now):
     if tier not in (2, 3) or metric not in ("total", "hourly"):
         raise ValueError("请选择有效的车次和价格类型")
     cutoff = now.timestamp() - HISTORY_SECONDS
-    records = db.execute("""SELECT bucket,value,title,shop,source,url,observed_at,qualifier
+    records = db.execute("""SELECT bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds
         FROM market_minimums WHERE tier=? AND metric=? AND observed_at>=? ORDER BY bucket""",
         (tier, metric, cutoff))
     points = []

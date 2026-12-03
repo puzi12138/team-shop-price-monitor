@@ -7,6 +7,7 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,13 +16,15 @@ import market_metrics
 from portable_shops import PortableShops
 from price_source import fetch_priceai
 from public_fetch import PublicFetch, public_url
-from shop_catalog import confirm_product, discover_shop, product_key
+from shop_catalog import BASE_16688, PLATFORM_16688, PLATFORM_LDXP, confirm_product, discover_shop, product_key
 from shop_import import canonical_shop, saved_merchants
 
 
 PRICEAI = "PriceAI"
 STORE = "店铺"
+PORTABLE = "常用清单"
 BEIJING = timezone(timedelta(hours=8))
+ROUND_BUDGET_SECONDS = 240
 STARTER_SHOPS = (
     ("诺亚的AI小铺", "https://www.16688.com.cn/shop/S461375"),
     ("牟利ai", "https://wzyp.cn/shop/2VWX76A4"),
@@ -76,6 +79,13 @@ def same_title(left, right):
     return normalize(left) == normalize(right)
 
 
+def catalogue_host(url):
+    host = urlsplit(url).hostname
+    if host in PLATFORM_LDXP:
+        return "wzyp.cn"
+    return urlsplit(BASE_16688).hostname if host in PLATFORM_16688 else host
+
+
 class Monitor:
     def __init__(self, folder, fetch=None, starter_shops=STARTER_SHOPS, notifier=None, clock=None, shop_list=None):
         self.folder = Path(folder)
@@ -109,6 +119,8 @@ class Monitor:
                     offer_id INTEGER PRIMARY KEY, total INTEGER, hourly INTEGER,
                     reason TEXT, hourly_reason TEXT, checked_at TEXT);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            self._init_shop_progress(db)
             if "min_qty" not in {col[1] for col in db.execute("PRAGMA table_info(offers)")}:
                 db.execute("ALTER TABLE offers ADD COLUMN min_qty REAL DEFAULT 1")
             old_columns = {col[1] for col in db.execute("PRAGMA table_info(samples)")}
@@ -119,6 +131,28 @@ class Monitor:
             for name, url in starter_shops:
                 db.execute("INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)",
                            (url, name, "内置店铺", json.dumps({"name": name, "url": url})))
+
+    @staticmethod
+    def _init_shop_progress(db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='portable_shop_progress'").fetchone():
+            return
+        # The previous catalogue used page 2 to mean either continuation or a completed scan.
+        shops = db.execute("""SELECT s.url,s.seed,s.enabled,r.message,
+            EXISTS(SELECT 1 FROM offers WHERE scope=s.url)
+            FROM shops s LEFT JOIN sources r ON r.scope=s.url""").fetchall()
+        for url, data, enabled, message, has_offers in shops:
+            host = urlsplit(url).hostname
+            if host not in PLATFORM_LDXP:
+                continue
+            seed = json.loads(data)
+            if seed.get("next_page") == 2:
+                seed["next_page"] = 1
+                db.execute("UPDATE shops SET seed=? WHERE url=?", (json.dumps(seed), url))
+            # Old rounds applied a visit even when the client skipped the request.
+            if enabled and not has_offers and (message or "").startswith(f"读取失败 · {host} 暂停请求至 "):
+                db.execute("UPDATE shops SET last_visit=0 WHERE url=?", (url,))
+        db.execute("""CREATE TABLE portable_shop_progress(
+            url TEXT PRIMARY KEY, last_visit INTEGER NOT NULL, next_page INTEGER, next_page_size INTEGER)""")
 
     @contextmanager
     def connect(self):
@@ -131,22 +165,43 @@ class Monitor:
             db.close()
 
     def cooldown(self, host):
+        names = tuple(PLATFORM_LDXP) if host in PLATFORM_LDXP else (host,)
+        placeholders = ",".join("?" for _ in names)
         with self.connect() as db:
-            row = db.execute("SELECT until FROM cooldown WHERE host=?", (host,)).fetchone()
-            return row[0] if row else 0
+            until, = db.execute(f"SELECT max(until) FROM cooldown WHERE host IN ({placeholders})", names).fetchone()
+            return until or 0
 
     def delay_host(self, host, until):
+        if host in PLATFORM_LDXP:
+            host = "wzyp.cn"
         with self.connect() as db:
             db.execute("INSERT INTO cooldown VALUES (?,?) ON CONFLICT(host) DO UPDATE SET until=max(until,excluded.until)",
                        (host, until))
 
     def _all_shops(self):
+        configured = self.portable.get()
         with self.connect() as db:
             stored = {r["url"]: dict(r) for r in db.execute("SELECT * FROM shops")}
+            if configured:
+                progress = db.execute("SELECT url,last_visit,next_page,next_page_size FROM portable_shop_progress")
+                for url, visit, page, size in progress:
+                    if shop := configured.get(url):
+                        shop["last_visit"] = visit
+                        if page is not None:
+                            shop["seed"].update(next_page=page, next_page_size=size)
         for r in stored.values():
             r["seed"] = json.loads(r["seed"])
-        stored.update(self.portable.get())
+        stored.update(configured)
         return stored
+
+    def _visit_shop(self, shop, visit):
+        """Remember real attempts across rounds and desktop restarts."""
+        with self.connect() as db:
+            if shop["origin"] == PORTABLE:
+                db.execute("""INSERT INTO portable_shop_progress(url,last_visit) VALUES(?,?)
+                    ON CONFLICT(url) DO UPDATE SET last_visit=excluded.last_visit""", (shop["url"], visit))
+            else:
+                db.execute("UPDATE shops SET last_visit=? WHERE url=?", (visit, shop["url"]))
 
     def shops(self):
         ordered = sorted(self._all_shops().values(), key=lambda r: (not r["enabled"],r["name"]))
@@ -170,8 +225,12 @@ class Monitor:
                 seed=excluded.seed, origin=excluded.origin,last_visit=0""", (url, name, int(enabled), json.dumps(seed)))
 
     def toggle_shop(self, url, enabled):
-        if url in self.portable.get():
-            self.portable.toggle(url, enabled)
+        configured = self.portable.get().get(url)
+        if configured:
+            if self.portable.toggle(url, enabled) and configured["enabled"] != enabled:
+                with self.connect() as db:
+                    db.execute("DELETE FROM portable_shop_progress WHERE url=?", (url,))
+                    db.execute("UPDATE offers SET seen=0 WHERE scope=?", (url,))
             return
         with self.connect() as db:
             db.execute("UPDATE shops SET enabled=?,last_visit=0 WHERE url=?", (int(enabled), url))
@@ -206,7 +265,7 @@ class Monitor:
             return [dict(r) for r in db.execute("SELECT name,message,checked_at FROM sources ORDER BY checked_at DESC,name")]
 
     def _record(self, scope, name, rows, notes, seeds=(), failed=False, next_page=None, next_page_size=None,
-                observed=None, supplement=False):
+                observed=None, supplement=False, portable=False):
         moment = self.clock().astimezone(BEIJING).replace(microsecond=0)
         checked = moment.strftime("%Y-%m-%d %H:%M:%S")
         source = PRICEAI if scope == PRICEAI else STORE
@@ -274,16 +333,16 @@ class Monitor:
                 previous = db.execute("SELECT message FROM sources WHERE scope=?", (scope,)).fetchone()
                 message = (previous[0] + " · " if previous else "") + f"另核实 {count} 条商品详情"
             db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)", (scope, name, message, checked))
-            if source == STORE and not supplement:
-                db.execute("UPDATE shops SET last_visit=? WHERE url=?", (int(time.time()), scope))
-                if next_page is not None:
-                    current = db.execute("SELECT seed FROM shops WHERE url=?", (scope,)).fetchone()
-                    if current:
-                        stored = json.loads(current[0])
-                        stored["next_page"] = next_page
-                        if next_page_size:
-                            stored["next_page_size"] = next_page_size
-                        db.execute("UPDATE shops SET seed=? WHERE url=?", (json.dumps(stored), scope))
+            if source == STORE and not supplement and next_page is not None:
+                if portable:
+                    db.execute("UPDATE portable_shop_progress SET next_page=?,next_page_size=? WHERE url=?",
+                               (next_page, next_page_size, scope))
+                elif current := db.execute("SELECT seed FROM shops WHERE url=?", (scope,)).fetchone():
+                    stored = json.loads(current[0])
+                    stored["next_page"] = next_page
+                    if next_page_size:
+                        stored["next_page_size"] = next_page_size
+                    db.execute("UPDATE shops SET seed=? WHERE url=?", (json.dumps(stored), scope))
         return message
 
     def _resolved_shop(self, seed, rows):
@@ -301,8 +360,9 @@ class Monitor:
                 return canonical
             entry = json.loads(old["seed"])
             entry.update(url=canonical, product_url=old_url)
-            db.execute("""INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed)
-                VALUES(?,?,?,?,?)""", (canonical, old["name"], old["enabled"], old["origin"], json.dumps(entry)))
+            db.execute("""INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed,last_visit)
+                VALUES(?,?,?,?,?,?)""", (canonical, old["name"], old["enabled"], old["origin"],
+                                          json.dumps(entry), old["last_visit"]))
             db.execute("DELETE FROM shops WHERE url=?", (old_url,))
             db.execute("DELETE FROM sources WHERE scope=?", (old_url,))
         return canonical
@@ -431,7 +491,7 @@ class Monitor:
                 return
             observed = []
             scanned_products = set()
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + ROUND_BUDGET_SECONDS
             def bounded_fetch(*args, **kwargs):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("本轮目录读取时间已用完，下轮继续")
@@ -451,42 +511,66 @@ class Monitor:
             except Exception as error:
                 quotes, seeds, agg_notes = [], [], [error]
                 aggregate_failed = True
-            active = sorted((s for s in self._all_shops().values() if s["enabled"]),
-                            key=lambda s: (s["last_visit"], s["origin"] != "常用清单", s["url"]))
+            ordered = sorted((s for s in self._all_shops().values() if s["enabled"]),
+                             key=lambda s: (s["last_visit"], s["origin"] != PORTABLE, s["url"]))
+            groups = {}
+            for shop in ordered:
+                groups.setdefault(catalogue_host(shop["url"]), []).append(shop)
+            active = [shop for group in zip_longest(*groups.values()) for shop in group if shop is not None]
+            # An epoch-based sequence also orders same-second attempts and survives a clock reversal.
+            visit = max(time.time_ns() // 1_000_000, max((s["last_visit"] for s in ordered), default=0))
             visited = set()
-            deferred = []
+            deferred = {}
+            host_pauses = {}
             for index, shop in enumerate(active, 1):
+                url = shop["url"]
                 if time.monotonic() >= deadline:
-                    deferred = [s["url"] for s in active[index - 1:] if s["url"] not in visited]
+                    deferred.update((s["url"], None) for s in active[index - 1:])
                     break
-                current = self._all_shops().get(shop["url"])
-                if not current or not current["enabled"] or shop["url"] in visited:
+                if url in visited:
+                    continue
+                host = catalogue_host(url)
+                until = self.cooldown(host)
+                if until > time.time():
+                    deferred[url] = host
+                    host_pauses[host] = until
+                    continue
+                current = self._all_shops().get(url)
+                if not current or not current["enabled"]:
                     continue
                 report(f"正在读取店铺 {index}/{len(active)} · {shop['name']}")
-                seed = dict(shop["seed"])
+                visit += 1
+                self._visit_shop(current, visit)
+                seed = dict(current["seed"])
                 try:
                     rows, notes = discover_shop(seed, bounded_fetch)
                     scope = self._resolved_shop(seed, rows)
                     if scope not in visited:
                         merchant = self._all_shops().get(scope)
                         if merchant and merchant["enabled"]:
-                            if scope != shop["url"]:
+                            if scope != url:
+                                self._visit_shop(merchant, visit)
                                 for item in rows:
                                     item["shop"] = merchant["name"]
                             self._record(scope, merchant["name"], rows, notes, next_page=seed.get("next_page"),
-                                         next_page_size=seed.get("next_page_size"), observed=observed)
+                                         next_page_size=seed.get("next_page_size"), observed=observed,
+                                         portable=merchant["origin"] == PORTABLE)
                             scanned_products.update((product_key(r["url"]), str(r.get("variant") or ""))
                                                     for r in rows if r.get("url") and r.get("stock") is not None)
                             visited.add(scope)
                 except Exception as error:
-                    self._record(shop["url"], shop["name"], [], [error], failed=True)
-                if shop["origin"] == "常用清单":
-                    self.portable.update_progress(shop["url"],seed.get("next_page"),seed.get("next_page_size"),int(time.time()))
+                    self._record(url, current["name"], [], [error], failed=True)
+            deferred = {url: host for url, host in deferred.items() if url not in visited}
             with self.connect() as db:
                 db.executemany("UPDATE offers SET seen=0 WHERE scope=?", [(s,) for s in deferred])
             agg_notes = list(agg_notes)
             if time.monotonic() < deadline:
                 agg_notes.extend(self._confirm_missing(quotes, seeds, scanned_products, observed, bounded_fetch))
+            for host, until in host_pauses.items():
+                count = sum(host == deferred_host for deferred_host in deferred.values())
+                if count:
+                    retry = datetime.fromtimestamp(until, BEIJING).strftime("%m-%d %H:%M")
+                    agg_notes.append(f"{host} 限流至 {retry}，{count} 家店铺等待复查")
             if deferred:
                 agg_notes.append(f"本轮剩余 {len(deferred)} 家店铺，下一轮优先读取")
             catalog = {identity(r): r for r in observed}

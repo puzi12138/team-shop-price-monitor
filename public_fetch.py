@@ -10,10 +10,11 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from shop_catalog import PLATFORM_SHOP_API
+from shop_catalog import PLATFORM_LDXP, PLATFORM_SHOP_API
 
 
 CATALOG_PAUSE_SECONDS = 90
+LDXP_REQUEST_INTERVAL = 3.0
 
 
 def public_url(address):
@@ -65,10 +66,13 @@ class PublicFetch(HTTPRedirectHandler):
         addresses = socket.getaddrinfo(host, urlsplit(url).port or 443, type=socket.SOCK_STREAM)
         if any(not ipaddress.ip_address(entry[4][0]).is_global for entry in addresses):
             raise ValueError("店铺域名未解析到公网地址")
-        delay = self.last_access.get(host, 0) + 0.6 - time.monotonic()
+        # Linked storefronts use the same platform. Space catalogue, detail and redirect requests together.
+        group, interval = ("wzyp.cn", LDXP_REQUEST_INTERVAL) if host in PLATFORM_LDXP else (host, 0.6)
+        previous = self.last_access.get(group)
+        delay = previous + interval - time.monotonic() if previous is not None else 0
         if delay > 0:
             time.sleep(delay)
-        self.last_access[host] = time.monotonic()
+        self.last_access[group] = time.monotonic()
         return url
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):

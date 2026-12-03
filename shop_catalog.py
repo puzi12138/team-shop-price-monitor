@@ -14,10 +14,10 @@ from catalog_rules import tier_for
 PLATFORM_16688 = {
     "16688.com.cn", "www.16688.com.cn", "16688.store", "www.16688.store",
 }
-PLATFORM_SHOP_API = {
+PLATFORM_LDXP = {
     "wzyp.cn", "www.wzyp.cn", "ldxp.cn", "www.ldxp.cn", "pay.ldxp.cn",
-    "catfk.com", "www.catfk.com",
 }
+PLATFORM_SHOP_API = PLATFORM_LDXP | {"catfk.com", "www.catfk.com"}
 BASE_16688 = "https://www.16688.com.cn"
 DETAIL_16688 = BASE_16688 + "/shopApi/goods/detail"
 PRODUCT_HOSTS = {
@@ -238,6 +238,60 @@ def _catalog_16688(url, product_url, name, fetch):
     return list(offers.values()), notes
 
 
+def _shop_api_page(fetch, base, shop_no, page, size):
+    payload = _payload(fetch, base + "/shopApi/Shop/goodsList", {
+        "token": shop_no, "keywords": "", "category_id": 0, "goods_type": "card",
+        "current": page, "pageSize": size,
+    })
+    items = payload.get("list")
+    if not isinstance(items, list):
+        raise ValueError("店铺目录返回的格式无法识别")
+    return items, _number(payload.get("total"))
+
+
+def _shop_api_offers(items, name, shop_no, base):
+    shop_url = f"{base}/shop/{shop_no}"
+    host = urlsplit(base).hostname
+    offers = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        seller = item.get("user")
+        seller_no = seller.get("token") if isinstance(seller, dict) else None
+        if seller_no and seller_no != shop_no:
+            continue
+        key = str(item.get("goods_key") or "")
+        if not ITEM_KEY.fullmatch(key):
+            link = _url(item.get("link"))
+            key = _route(link, ITEM_SHOP_API_PATH) if urlsplit(link).hostname == host else ""
+        if not key:
+            continue
+        product_url = f"{base}/item/{key}"
+        offer = _offer_shop_api(item, name or shop_no, shop_url, product_url)
+        if offer:
+            offers[key] = offer
+    return offers
+
+
+def _catalog_ldxp_page(seed, name, shop_no, base, fetch):
+    """Read one rotating page so large catalogues do not monopolize the platform."""
+    page = seed.get("next_page")
+    size = seed.get("next_page_size")
+    if type(page) is not int or page < 2 or type(size) is not int or not 1 <= size <= PAGE_SIZE:
+        page, size = 1, PAGE_SIZE
+    items, total = _shop_api_page(fetch, base, shop_no, page, size)
+    width = min(size, len(items)) if page == 1 and items else size
+    # A short/empty continuation also resets the first page width if the catalogue changed.
+    has_more = len(items) >= width and (total is None or total > (page - 1) * width + len(items))
+    next_page = page + 1 if has_more else 1
+    seed.update(next_page=next_page, next_page_size=width)
+    offers = _shop_api_offers(items, name, shop_no, base)
+    summary = f"读取公开目录第 {page} 页，共 {len(offers)} 件商品"
+    if total is not None:
+        summary += f"，目录标注 {int(total)} 件"
+    return list(offers.values()), [summary, f"下次读取第 {next_page} 页"]
+
+
 def _catalog_shop_api(seed, url, product_url, name, fetch, host):
     base = "https://" + host
     shop_no = _route(url, SHOP_PATH)
@@ -251,7 +305,8 @@ def _catalog_shop_api(seed, url, product_url, name, fetch, host):
         if not ITEM_KEY.fullmatch(shop_no):
             return [], ["商品详情未确认所属店铺"]
 
-    shop_url = f"{base}/shop/{shop_no}"
+    if host in PLATFORM_LDXP:
+        return _catalog_ldxp_page(seed, name, shop_no, base, fetch)
     offers = {}
     notes = []
     seen_pages = set()
@@ -264,13 +319,7 @@ def _catalog_shop_api(seed, url, product_url, name, fetch, host):
     pages_read = 0
     for _ in range(MAX_PAGES):
         try:
-            payload = _payload(fetch, base + "/shopApi/Shop/goodsList", {
-                "token": shop_no, "keywords": "", "category_id": 0, "goods_type": "card",
-                "current": page, "pageSize": requested_width,
-            })
-            items = payload.get("list")
-            if not isinstance(items, list):
-                raise ValueError("店铺目录返回的格式无法识别")
+            items, total = _shop_api_page(fetch, base, shop_no, page, requested_width)
         except (RuntimeError, OSError, ValueError) as exc:
             if page == 1:
                 raise
@@ -279,7 +328,7 @@ def _catalog_shop_api(seed, url, product_url, name, fetch, host):
             break
         pages_read += 1
         if page == 1:
-            reported_total = _number(payload.get("total"))
+            reported_total = total
         if not items:
             cursor = 2
             break
@@ -290,23 +339,7 @@ def _catalog_shop_api(seed, url, product_url, name, fetch, host):
             cursor = page
             break
         seen_pages.add(page_keys)
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            seller = item.get("user")
-            seller_no = seller.get("token") if isinstance(seller, dict) else None
-            if seller_no and seller_no != shop_no:
-                continue
-            key = str(item.get("goods_key") or "")
-            if not ITEM_KEY.fullmatch(key):
-                link = _url(item.get("link"))
-                key = _route(link, ITEM_SHOP_API_PATH) if urlsplit(link).hostname == host else ""
-            if not key:
-                continue
-            product_url = f"{base}/item/{key}"
-            offer = _offer_shop_api(item, name or shop_no, shop_url, product_url)
-            if offer:
-                offers[key] = offer
+        offers.update(_shop_api_offers(items, name, shop_no, base))
         if page == 1:
             width = len(items)
             # Keep later offsets aligned when the shop caps the page size.
