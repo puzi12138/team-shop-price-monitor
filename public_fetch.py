@@ -10,6 +10,11 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from shop_catalog import PLATFORM_SHOP_API
+
+
+CATALOG_PAUSE_SECONDS = 90
+
 
 def public_url(address):
     parts = urlsplit(str(address).strip())
@@ -72,6 +77,19 @@ class PublicFetch(HTTPRedirectHandler):
             raise ValueError("店铺接口跳转到其他域名，请更新店铺网址")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+    def _check_catalog_response(self, url, headers):
+        parts = urlsplit(url)
+        if parts.hostname not in PLATFORM_SHOP_API or parts.path != "/shopApi/Shop/goodsList":
+            return
+        content_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        limit_error = headers.get("X-Tengine-Error", "").strip().lower()
+        # The platform can explicitly report a rate limit on an HTTP 200 HTML response.
+        if content_type == "text/html" and limit_error == "denied by http_ratelimit":
+            duration = max(CATALOG_PAUSE_SECONDS, retry_after(headers.get("Retry-After"), CATALOG_PAUSE_SECONDS))
+            until = time.time() + duration
+            self.configure_cooldown(parts.hostname, until)
+            raise RuntimeError(f"{parts.hostname} 店铺目录暂时限流，暂停请求至 {datetime.fromtimestamp(until):%m-%d %H:%M}")
+
     def __call__(self, url, json_data=None):
         pointer = json_data is None and url == "https://data.priceai.cc/latest.json"
         if pointer and self.pointer_cache.get("valid_until", 0) > time.time():
@@ -87,6 +105,8 @@ class PublicFetch(HTTPRedirectHandler):
         req = Request(url, data=data, headers=headers)
         try:
             with self.opener.open(req, timeout=12) as response:
+                if json_data is not None:
+                    self._check_catalog_response(url, response.headers)
                 body = response.read(self.limit + 1)
                 if len(body) > self.limit:
                     raise ValueError("单页超过读取上限")

@@ -25,6 +25,11 @@ BEIJING = timezone(timedelta(hours=8))
 STARTER_SHOPS = (
     ("诺亚的AI小铺", "https://www.16688.com.cn/shop/S461375"),
     ("牟利ai", "https://wzyp.cn/shop/2VWX76A4"),
+    ("珠世AI", "https://www.16688.com.cn/shop/S265669"),
+    ("爱搜 AISO", "https://www.16688.com.cn/shop/S440585"),
+    ("玉米的AI小铺", "https://www.16688.com.cn/shop/S839885"),
+    ("gmd", "https://www.16688.com.cn/shop/S500101"),
+    ("👑XAI店铺（全品类✨超市）🔥", "https://www.16688.com.cn/shop/S209643"),
 )
 
 
@@ -113,7 +118,7 @@ class Monitor:
             market_metrics.init_metrics(db)
             for name, url in starter_shops:
                 db.execute("INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)",
-                           (url, name, "PriceAI 已知店铺", json.dumps({"name": name, "url": url})))
+                           (url, name, "内置店铺", json.dumps({"name": name, "url": url})))
 
     @contextmanager
     def connect(self):

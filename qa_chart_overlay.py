@@ -1,0 +1,155 @@
+"""Exercise the two-car dashboard on the platform Tk runtime."""
+
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
+import tkinter as tk
+import unittest
+
+
+import trend_view as chart
+
+
+class DecemberClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 12, 3, 18, 20, tzinfo=chart.BEIJING).astimezone(tz)
+
+
+BASE = int(datetime(2026, 12, 3, 17, 40, tzinfo=chart.BEIJING).timestamp())
+
+
+def quote(tier, minute, value, pending=False):
+    bucket = BASE + minute * 60
+    return dict(bucket=bucket, value=str(value), checked_at=chart._beijing_time(bucket + 44).isoformat(),
+                title=f"{tier} 车测试商品", shop=f"{tier} 号店", source="店铺",
+                url=f"https://shop.example/{tier}/{minute}", qualifier=chart.PENDING_LABEL if pending else "")
+
+
+class MenuStub:
+    def __init__(self, *args, **kwargs):
+        self.items = {}
+
+    def add_command(self, label, command):
+        self.items[label] = command
+
+    def tk_popup(self, x, y):
+        pass
+
+    def grab_release(self):
+        pass
+
+
+class TrendDashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.launch = []
+        self.options = []
+        self.rows = {
+            (2, "total"): [
+                quote(2, 0, 14.3), quote(2, 2, 15, True),
+                quote(2, 6, 14), quote(2, 8, 13),
+            ],
+            (3, "total"): [quote(3, 0, 14.3), quote(3, 2, 15), quote(3, 4, 16), quote(3, 6, 17)],
+            (2, "hourly"): [quote(2, 2, 3.5)],
+            (3, "hourly"): [],
+        }
+        self.clock = patch.object(chart, "datetime", DecemberClock)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.window = tk.Tk()
+        self.window.geometry("1010x650+2+2")
+        self.addCleanup(self.window.destroy)
+        self.view = chart.TrendView(self.window, self.query, round, self.launch.append, self.show_quote)
+        self.view.pack(fill="both", expand=True)
+        self.window.update()
+        self.view.reload()
+        self.canvas = self.view.canvas
+
+    def query(self, tier, metric):
+        rows = self.rows[(tier, metric)]
+        if isinstance(rows, Exception):
+            raise rows
+        return rows
+
+    def show_quote(self, tier, metric):
+        self.options.append((tier, metric))
+
+    def event(self, minute, value):
+        return SimpleNamespace(x=self.view._x(BASE + minute * 60), y=self.view._y(value), x_root=100, y_root=100)
+
+    def test_shared_axis_and_independent_gaps(self):
+        self.assertEqual(len(self.canvas.find_withtag("series-2")), 2)
+        self.assertEqual(len(self.canvas.find_withtag("series-3")), 1)
+        second = self.canvas.find_withtag("series-2")[0]
+        third = self.canvas.find_withtag("series-3")[0]
+        self.assertEqual(self.canvas.coords(second)[:4], self.canvas.coords(third)[:4])
+        self.assertEqual(self.canvas.itemcget(second, "fill"), chart.SERIES[2]["ink"])
+        self.assertEqual(self.canvas.itemcget(third, "fill"), chart.SERIES[3]["ink"])
+        self.assertTrue(self.canvas.itemcget(third, "dash"))
+        self.assertTrue(self.canvas.find_withtag("qualifier-legend"))
+        self.assertIn("17:48", self.view.summary[2][1].get())
+        self.assertIn("17:46", self.view.summary[3][1].get())
+
+    def test_hover_shows_both_and_marks_missing_record(self):
+        self.view._hover(self.event(2, 15))
+        for tier, name in ((2, "二车"), (3, "三车")):
+            line = self.canvas.find_withtag(f"hover-tier-{tier}")[0]
+            self.assertIn(f"{name}  ¥15.00", self.canvas.itemcget(line, "text"))
+        self.assertIn(chart.PENDING_LABEL,
+                      self.canvas.itemcget(self.canvas.find_withtag("hover-tier-2")[0], "text"))
+        self.view._hover(self.event(4, 16))
+        self.assertIn("暂无记录", self.canvas.itemcget(self.canvas.find_withtag("hover-tier-2")[0], "text"))
+
+    def test_open_product_choices_and_quote_filter(self):
+        menu = MenuStub()
+        with patch.object(chart.tk, "Menu", return_value=menu):
+            self.view._open_point(self.event(0, 14.3))
+        self.assertEqual(self.launch, [])
+        self.assertEqual(list(menu.items), ["打开二车商品 · ¥14.30", "打开三车商品 · ¥14.30"])
+        menu.items["打开三车商品 · ¥14.30"]()
+        self.view._open_point(self.event(8, 13))
+        self.assertEqual(self.launch, ["https://shop.example/3/0", "https://shop.example/2/8"])
+        self.view._show_quotes()
+        self.view._show_quotes(2)
+        self.view.metric.set(chart.HOURLY_LABEL)
+        self.view._show_quotes(3)
+        self.assertEqual(self.options, [(None, "total"), (2, "total"), (3, "hourly")])
+
+    def test_metric_zoom_partial_error_and_narrow_window(self):
+        self.view.metric.set(chart.HOURLY_LABEL)
+        self.view.reload(reset=True)
+        self.assertEqual(self.view.summary[2][0].get(), "¥3.50/小时")
+        self.assertIn("暂无采样", self.view.summary[3][1].get())
+        self.assertTrue(self.canvas.find_withtag("point-2"))
+        self.assertFalse(self.canvas.find_withtag("point-3"))
+        self.view._zoom(.5)
+        self.assertNotEqual(self.view.visible_range, self.view.full_range)
+        self.view.reload()
+        self.assertNotEqual(self.view.visible_range, self.view.full_range)
+        self.window.geometry("620x435")
+        self.window.update()
+        self.view._draw()
+        self.assertIsNotNone(self.view.plot_bounds)
+        self.assertTrue(self.canvas.find_withtag("point-2"))
+        self.rows[(3, "hourly")] = RuntimeError("failed")
+        self.view.reload()
+        self.assertEqual(self.view.summary[3][1].get(), "趋势记录读取失败")
+        self.assertTrue(self.canvas.find_withtag("point-2"))
+
+    def test_long_view_keeps_extrema_and_two_series(self):
+        days = 14 * 24 * 60
+        for tier in chart.SERIES:
+            self.rows[(tier, "total")] = [quote(tier, minute, 99 if minute == -90 else 14 + tier)
+                                         for minute in range(-days + 20, 10, 2)]
+        self.view.period.set(chart.HISTORY_LABEL)
+        self.view.reload()
+        self.assertGreater(len(self.view.visible_times), 10000)
+        for tier in chart.SERIES:
+            line = self.canvas.find_withtag(f"series-{tier}")[0]
+            coordinates = self.canvas.coords(line)
+            self.assertLess(len(coordinates), 2 * len(self.view.visible_times))
+            self.assertAlmostEqual(min(coordinates[1::2]), self.view._y(99))
+
+
+if __name__ == "__main__":
+    unittest.main()

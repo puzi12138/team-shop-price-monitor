@@ -17,8 +17,7 @@ _SCHEMA = "price-radar.v1"
 _TEAM = "chatgpt-team-business"
 _PRESETS = {"team_car_rotation": "轮转/定时踢", "team_x5": "5x Team"}
 _CONTEXT_PRIORITY = {_TEAM: 0, "team_car_rotation": 1, "team_x5": 2}
-_DISCOVERY_VERSION = 1
-_RELATED_LIMIT = 24
+_DISCOVERY_VERSION = 2
 _RELATED_SLUGS = (
     "chatgpt-plus", "chatgpt-plus-recharge", "chatgpt-go",
     "chatgpt-pro-5x-account", "chatgpt-pro-5x", "chatgpt-pro-20x-account",
@@ -119,9 +118,10 @@ def _update_snapshot(fetch, state):
         by_slug = {product["slug"]: product for product in products
                    if isinstance(product, dict) and isinstance(product.get("slug"), str)}
         team = by_slug.get(_TEAM)
-        related, related_count = _related_shops(by_slug, team)
+        related = _related_shops(by_slug, team)
         state.update(snapshot_id=snapshot_id, team=team, discovery_version=_DISCOVERY_VERSION,
-                     related=related, related_count=related_count)
+                     related=related)
+        state.pop("related_count", None)
     state["generated_at"] = pointer.get("generated_at")
 
 
@@ -160,7 +160,7 @@ def _related_shops(by_slug, team):
             seed = _shop_seed(offer, url)
             if seed and seed["url"] not in known:
                 related.setdefault(seed["url"], seed)
-    return list(related.values())[:_RELATED_LIMIT], len(related)
+    return list(related.values())
 
 
 def _stock(offer, seen_at, snapshot_at, now):
@@ -300,7 +300,6 @@ def _parse_snapshot(state, now):
         if isinstance(seed, dict) and _public_url(seed.get("url")):
             seeds.setdefault(seed["url"], seed)
     extra_count = len(seeds) - team_count
-    related_count = state.get("related_count", extra_count)
 
     team_time = groups.get(_TEAM, {}).get("snapshot_generated_at")
     if stamp := _timestamp(team_time or state.get("generated_at")):
@@ -310,8 +309,6 @@ def _parse_snapshot(state, now):
     elif any(row["source_stale"] for row in rows.values()):
         notes.append("PriceAI 部分报价的库存时效已过或无法确认。")
     notes.append(f"本快照识别 {len(seeds)} 家店铺入口，Team 榜单 {team_count} 家，ChatGPT 相关榜单另发现 {extra_count} 家。")
-    if type(related_count) is int and related_count > extra_count:
-        notes.append(f"相关榜单共识别 {related_count} 家额外店铺，本快照优先收录 {extra_count} 家。")
     return list(rows.values()), list(seeds.values()), notes
 
 
