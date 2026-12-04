@@ -322,7 +322,8 @@ def fetch_priceai(fetch, *, cache_path=None):
         state = _STATE[key]
         now = datetime.now(timezone.utc)
         last_poll = _timestamp(state.get("last_poll"))
-        if last_poll is None or not timedelta(0) <= now - last_poll < _POLL_INTERVAL:
+        poll_due = last_poll is None or not timedelta(0) <= now - last_poll < _POLL_INTERVAL
+        if poll_due:
             state.update(schema=_SCHEMA, last_poll=now.isoformat())
             try:
                 _update_snapshot(fetch, state)
@@ -330,4 +331,8 @@ def fetch_priceai(fetch, *, cache_path=None):
             except (OSError, ValueError, RuntimeError) as error:
                 state["error"] = str(error).splitlines()[0] if str(error) else type(error).__name__
             _save_state(path, state)
-        return _parse_snapshot(state, now)
+        rows, seeds, notes = _parse_snapshot(state, now)
+        if not poll_due:
+            for row in rows:
+                row["snapshot_reused"] = True
+        return rows, seeds, notes

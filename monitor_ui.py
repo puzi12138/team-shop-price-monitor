@@ -192,6 +192,7 @@ class DesktopMonitor:
         self.setting_quote_filters = False
         self.last_started = None
         self.last_quote_poll = None
+        self.quote_round = None
         self.quotes = []
         self.quote_rows = {}
         self.shop_rows = {}
@@ -324,6 +325,7 @@ class DesktopMonitor:
         self._build_shops(tabs)
         self._build_alerts(tabs)
         self._build_status(tabs)
+        tabs.bind("<<NotebookTabChanged>>", self._tab_changed)
         footer = ttk.Frame(outer, padding=(self._px(4), self._px(7), self._px(4), 0))
         footer.pack(fill="x")
         dot_size = self._px(8)
@@ -576,7 +578,10 @@ class DesktopMonitor:
         self.quote_rows = self._update_table(self.quote_table, rows, _quote_key(selected) if selected else None,
                                             _quote_key, self._quote_values,
                                             lambda row: "available" if row.get("stock") is True else "unconfirmed")
-        self.quote_count.set(f"显示 {len(rows)} / {len(self.quotes)} 条报价")
+        stamp = self.quote_round and self.quote_round.get("started_at")
+        batch_time = datetime.fromtimestamp(stamp, BEIJING).strftime("%m-%d %H:%M:%S") if stamp else ""
+        self.quote_count.set(f"本轮 {batch_time}  ·  显示 {len(rows)} / {len(self.quotes)} 条" if stamp
+                             else "等待本轮报价")
         self._quote_selection()
 
     @staticmethod
@@ -623,8 +628,19 @@ class DesktopMonitor:
 
     def _reload_quotes(self):
         self.last_quote_poll = monotonic()
-        self.quotes = self.api.latest()
-        self._render_quotes()
+        state, quotes = self.api.latest_round()
+        changed = quotes != self.quotes or state != self.quote_round
+        self.quote_round = state
+        if changed or not self.quote_count.get():
+            self.quotes = quotes
+            self._render_quotes()
+
+    def _tab_changed(self, _):
+        if self.tabs.select() == str(self.quote_page):
+            try:
+                self._reload_quotes()
+            except Exception as exc:
+                self._show_activity(f"读取本地报价失败 · {exc}", ERROR)
 
     def _reload_alerts(self):
         def key(row):
@@ -826,7 +842,8 @@ class DesktopMonitor:
             self.events.put(("refresh_error", f"采样遇到错误 · {exc}"))
         else:
             completed = datetime.now(BEIJING)
-            result = latest_report if "本轮跳过" in latest_report else f"{completed:%H:%M:%S} 采样结束（北京时间）"
+            elapsed = monotonic() - self.last_started
+            result = latest_report if "本轮跳过" in latest_report else f"{completed:%H:%M:%S} 采样结束 · 用时 {elapsed:.1f} 秒"
             self.events.put(("done", result))
 
     def _tick(self):
@@ -845,9 +862,11 @@ class DesktopMonitor:
                         self._start_refresh()
         except Empty:
             pass
-        # Countdown prices can change while the list is open even when networking is paused.
+        # Read the local table as a scan progresses. This never requests another shop page.
         if self.quote_table.winfo_ismapped() and self.last_quote_poll is not None:
-            if monotonic() - self.last_quote_poll >= REFRESH_SECONDS:
+            active = self.refreshing or (self.quote_round and self.quote_round["completed_at"] is None)
+            interval = 0.5 if active else 3
+            if monotonic() - self.last_quote_poll >= interval:
                 try:
                     self._reload_quotes()
                 except Exception as exc:
@@ -874,4 +893,9 @@ def run(api):
             pass
     window = tk.Tk()
     DesktopMonitor(window, api)
+    def close_window():
+        api.close()
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close_window)
     window.mainloop()

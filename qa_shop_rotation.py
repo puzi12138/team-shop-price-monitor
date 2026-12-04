@@ -5,10 +5,11 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from monitor_core import BEIJING, ROUND_BUDGET_SECONDS, Monitor
+from monitor_core import BEIJING, Monitor
 
 
 CHAIN = "https://wzyp.cn"
@@ -27,15 +28,12 @@ class CatalogueRotationTests(unittest.TestCase):
         self.configuration = Path(scratch) / "常用店铺.json"
         self.configuration.write_text(json.dumps({"shops": [{"url": PORTABLE_SHOP}]}), encoding="utf-8")
         self.now = START
-        self.elapsed = 0
         self.calls = []
         self.delivered = []
         self.chain_capacity = 1
-        self.seconds_per_shop = 0
         self.next_pages = {}
         fake_time = SimpleNamespace(time=lambda: self.now.timestamp(),
-                                    time_ns=lambda: int(self.now.timestamp()) * 1_000_000_000,
-                                    monotonic=lambda: self.elapsed)
+                                    time_ns=lambda: int(self.now.timestamp()) * 1_000_000_000)
         self.enterContext(patch("monitor_core.time", fake_time))
         self.enterContext(patch("monitor_core.fetch_priceai", return_value=([], [], [])))
         self.enterContext(patch("monitor_core.discover_shop", side_effect=self.catalogue))
@@ -53,7 +51,6 @@ class CatalogueRotationTests(unittest.TestCase):
     def catalogue(self, seed, fetch):
         url = seed["url"]
         self.calls.append(url)
-        self.elapsed += self.seconds_per_shop
         if url.startswith(CHAIN):
             if self.chain_capacity == 0:
                 self.monitor.delay_host("wzyp.cn", self.now.timestamp() + 90)
@@ -70,14 +67,14 @@ class CatalogueRotationTests(unittest.TestCase):
 
     def advance(self, seconds=300):
         self.now += timedelta(seconds=seconds)
-        self.elapsed += seconds
         self.calls.clear()
         self.chain_capacity = 1
         self.monitor = self.reopen()
 
     def test_paused_requests_wait_without_losing_real_quotes_or_rotation(self):
         self.monitor.refresh()
-        self.assertEqual(self.calls, [PORTABLE_SHOP, OTHER_SHOP, SECOND_SHOP])
+        self.assertEqual([url for url in self.calls if url.startswith(CHAIN)], [PORTABLE_SHOP, SECOND_SHOP])
+        self.assertIn(OTHER_SHOP, self.calls)
         self.assertEqual(self.monitor.trend(2, "total")[-1]["shop"], "A")
         self.assertEqual(self.monitor.trend(2, "hourly")[-1]["value"], "2.40")
         self.assertEqual(self.monitor.trend(3, "total")[-1]["shop"], "另一平台")
@@ -107,13 +104,71 @@ class CatalogueRotationTests(unittest.TestCase):
         self.assertEqual(self.monitor.trend(2, "total")[-1]["shop"], "B")
         self.assertEqual([alert["shop"] for alert in self.delivered], ["A", "C", "B"])
 
-    def test_busy_catalogue_host_leaves_time_for_another_platform(self):
-        self.seconds_per_shop = ROUND_BUDGET_SECONDS // 2
+    def test_busy_catalogue_host_overlaps_other_platform_and_every_shop_runs(self):
         self.chain_capacity = 3
-        self.monitor.refresh()
-        self.assertEqual(self.calls, [PORTABLE_SHOP, OTHER_SHOP])
+        chain_waiting, other_finished, saw_overlap = Event(), Event(), Event()
+
+        def concurrent_catalogue(seed, fetch):
+            if seed["url"] == PORTABLE_SHOP:
+                chain_waiting.set()
+                if other_finished.wait(3):
+                    saw_overlap.set()
+            if seed["url"] == OTHER_SHOP and chain_waiting.wait(3):
+                other_finished.set()
+            return self.catalogue(seed, fetch)
+
+        with patch("monitor_core.discover_shop", side_effect=concurrent_catalogue):
+            self.monitor.refresh()
+        self.assertTrue(saw_overlap.is_set())
+        self.assertCountEqual(self.calls, [PORTABLE_SHOP, SECOND_SHOP, THIRD_SHOP, OTHER_SHOP])
         self.assertEqual(self.monitor.trend(3, "total")[-1]["shop"], "另一平台")
-        self.assertEqual(self.monitor._all_shops()[SECOND_SHOP]["last_visit"], 0)
+        self.assertGreater(self.monitor._all_shops()[SECOND_SHOP]["last_visit"], 0)
+
+    def test_priceai_overlaps_existing_stores_and_appends_a_discovered_store(self):
+        self.chain_capacity = 4
+        added = CHAIN + "/shop/E"
+        store_started, snapshot_started = Event(), Event()
+
+        def snapshot(*args, **kwargs):
+            snapshot_started.set()
+            if not store_started.wait(3):
+                raise TimeoutError("store worker did not run alongside PriceAI")
+            return [], [{"url": added, "name": "E"}], []
+
+        def catalogue(seed, fetch):
+            if seed["url"] == PORTABLE_SHOP:
+                store_started.set()
+                if not snapshot_started.wait(3):
+                    raise TimeoutError("PriceAI did not run alongside store worker")
+            return self.catalogue(seed, fetch)
+
+        with patch("monitor_core.fetch_priceai", side_effect=snapshot), patch("monitor_core.discover_shop", side_effect=catalogue):
+            self.monitor.refresh()
+        self.assertIn(added, self.calls)
+        self.assertEqual(self.monitor.latest_round()[0]["completed_at"], self.now.timestamp())
+
+    def test_window_close_stops_dispatching_and_discards_incomplete_quote_round(self):
+        first_started, finish_request = Event(), Event()
+
+        def catalogue(seed, fetch):
+            if seed["url"] == PORTABLE_SHOP:
+                first_started.set()
+                finish_request.wait(3)
+            return self.catalogue(seed, fetch)
+
+        with patch("monitor_core.discover_shop", side_effect=catalogue):
+            worker = Thread(target=self.monitor.refresh, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(first_started.wait(3))
+                self.monitor.close()
+            finally:
+                finish_request.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn(SECOND_SHOP, self.calls)
+        self.assertNotIn(THIRD_SHOP, self.calls)
+        self.assertEqual(self.monitor.latest_round(), (None, []))
 
     def test_linked_platform_hosts_share_pause_including_older_settings(self):
         alias = "https://pay.ldxp.cn/shop/E"

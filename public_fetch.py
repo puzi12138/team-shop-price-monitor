@@ -6,15 +6,24 @@ import socket
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from shop_catalog import PLATFORM_LDXP, PLATFORM_SHOP_API
+from shop_catalog import PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API
 
 
 CATALOG_PAUSE_SECONDS = 90
 LDXP_REQUEST_INTERVAL = 3.0
+
+
+def platform_host(host):
+    if host in PLATFORM_LDXP:
+        return "wzyp.cn"
+    if host in PLATFORM_16688:
+        return "www.16688.com.cn"
+    return "catfk.com" if host == "www.catfk.com" else host
 
 
 def public_url(address):
@@ -55,6 +64,8 @@ class PublicFetch(HTTPRedirectHandler):
         self.configure_cooldown = configure_cooldown
         self.opener = build_opener(self)
         self.last_access = {}
+        self.rate_locks = {}
+        self.rate_locks_guard = Lock()
         self.pointer_cache = {}
 
     def check(self, url):
@@ -67,12 +78,22 @@ class PublicFetch(HTTPRedirectHandler):
         if any(not ipaddress.ip_address(entry[4][0]).is_global for entry in addresses):
             raise ValueError("店铺域名未解析到公网地址")
         # Linked storefronts use the same platform. Space catalogue, detail and redirect requests together.
-        group, interval = ("wzyp.cn", LDXP_REQUEST_INTERVAL) if host in PLATFORM_LDXP else (host, 0.6)
-        previous = self.last_access.get(group)
-        delay = previous + interval - time.monotonic() if previous is not None else 0
-        if delay > 0:
-            time.sleep(delay)
-        self.last_access[group] = time.monotonic()
+        group = platform_host(host)
+        interval = LDXP_REQUEST_INTERVAL if group == "wzyp.cn" else 0.6
+        with self.rate_locks_guard:
+            if group not in self.rate_locks:
+                self.rate_locks[group] = Lock()
+            rate_lock = self.rate_locks[group]
+        with rate_lock:
+            previous = self.last_access.get(group)
+            delay = previous + interval - time.monotonic() if previous is not None else 0
+            if delay > 0:
+                time.sleep(delay)
+            # A different worker can receive a cooldown while this request waits its turn.
+            until = self.cooldown(host)
+            if until > time.time():
+                raise RuntimeError(f"{host} 暂停请求至 {datetime.fromtimestamp(until):%m-%d %H:%M}")
+            self.last_access[group] = time.monotonic()
         return url
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):

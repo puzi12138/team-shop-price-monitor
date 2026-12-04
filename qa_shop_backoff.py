@@ -1,7 +1,10 @@
 """Check a merchant catalogue that returns HTTP 200 on an explicit rate limit."""
 
 import io
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -76,3 +79,38 @@ class CatalogBackoffTests(unittest.TestCase):
                 self.fetch.opener.open.return_value = response(url, headers)
                 self.assertEqual(self.fetch(url, data)[2], b"<html></html>")
         self.assertEqual(self.paused, {})
+
+    def test_waiting_chain_workers_share_a_slot_while_other_platform_can_read(self):
+        waiting = threading.Event()
+        release = threading.Event()
+        granted = {}
+
+        def check(url):
+            self.fetch.check(url)
+            granted[url] = time.monotonic()
+
+        def pause(seconds):
+            waiting.set()
+            if not release.wait(3):
+                raise TimeoutError("test did not release waiting request")
+            time.sleep(seconds)
+
+        clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=pause)
+        with patch("public_fetch.time", clock), patch("public_fetch.LDXP_REQUEST_INTERVAL", 0.08):
+            self.fetch.check(CATALOGUE)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                first = pool.submit(check, CATALOGUE)
+                try:
+                    self.assertTrue(waiting.wait(2))
+                    alias = "https://www.wzyp.cn/shop/second"
+                    second = pool.submit(check, alias)
+                    other = pool.submit(self.fetch.check, OTHER_STORE)
+                    self.assertEqual(other.result(timeout=2), OTHER_STORE)
+                    self.assertFalse(first.done())
+                    self.assertFalse(second.done())
+                finally:
+                    release.set()
+                first.result(timeout=2)
+                second.result(timeout=2)
+                self.assertGreaterEqual(granted[alias] - granted[CATALOGUE], 0.07)
+                self.assertEqual(set(self.fetch.last_access), {"wzyp.cn", "www.16688.com.cn"})
