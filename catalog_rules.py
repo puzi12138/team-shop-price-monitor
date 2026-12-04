@@ -15,9 +15,12 @@ _CAR = re.compile(
     rf"(?<![0-9一二两三四五六七八九十])(?:第\s*)?({_ORDINAL})\s*(?:(?:号\s*)?车(?!牌|险)|轮(?!胎|车))"
 )
 _CAR_NUMBER = re.compile(rf"车次\s*[:=#]?\s*(?:第\s*)?({_ORDINAL})(?![\d.])")
-_OTHER_CAR = re.compile(r"(?:头车|首车|四车|五车|一轮|四轮|五轮)")
+# 头车 is an explicit first-car label. Other car numbers remain excluded so
+# a listing for a different product cannot silently enter this monitor.
+_HEAD_CAR = re.compile(r"(?<![0-9一二两三四五六七八九十])(?:头车|首车)(?!牌|险)")
+_OTHER_CAR = re.compile(r"(?:四车|五车|四轮|五轮)")
 _NEGATED_CAR = re.compile(
-    rf"(?:不是|并非|不含|不卖|不要|无|非)\s*(?:第\s*)?{_ORDINAL}\s*(?:(?:号\s*)?车|轮)"
+    rf"(?:不是|并非|不含|不卖|不要|无|非)\s*(?:(?:第\s*)?{_ORDINAL}\s*(?:(?:号\s*)?车|轮)|头车|首车|一车|一轮)"
 )
 _OTHER_PRODUCT = re.compile(
     r"资格号|试用资格|标准席位|成员账号|母号|子号|兑换码|剪映"
@@ -97,12 +100,14 @@ def _normalized(value):
 
 
 def tier_for(title, context=""):
-    """Return an explicitly identified ChatGPT Team second or third car."""
+    """Return an explicitly identified ChatGPT Team car tier."""
     text = _normalized(title)
     category = _normalized(context)
     car_markers = _CAR.findall(text) + _CAR_NUMBER.findall(text)
     car_numbers = {_NUMBERS[marker] if marker in _NUMBERS else int(marker) for marker in car_markers}
-    if car_numbers not in ({2}, {3}) or _OTHER_CAR.search(text) or _NEGATED_CAR.search(text):
+    if _HEAD_CAR.search(text):
+        car_numbers.add(1)
+    if car_numbers not in ({1}, {2}, {3}) or _OTHER_CAR.search(text) or _NEGATED_CAR.search(text):
         return None
     if _OTHER_PRODUCT.search(text) or _OTHER_PRODUCT.search(category):
         return None

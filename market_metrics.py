@@ -182,7 +182,7 @@ def finish_round(db, rows, now):
 
 def trend(db, tier, metric, now):
     """Return observed minima. A bucket without a valid observation is absent."""
-    if tier not in (2, 3) or metric not in ("total", "hourly"):
+    if tier not in (1, 2, 3) or metric not in ("total", "hourly"):
         raise ValueError("请选择有效的车次和价格类型")
     cutoff = now.timestamp() - HISTORY_SECONDS
     records = db.execute("""SELECT bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds

@@ -1,4 +1,4 @@
-"""Exercise the two-car dashboard on the platform Tk runtime."""
+"""Exercise the three-car dashboard on the platform Tk runtime."""
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -45,11 +45,13 @@ class TrendDashboardTests(unittest.TestCase):
         self.launch = []
         self.options = []
         self.rows = {
+            (1, "total"): [quote(1, 0, 14.3), quote(1, 2, 14.1), quote(1, 6, 12.5)],
             (2, "total"): [
                 quote(2, 0, 14.3), quote(2, 2, 15, True),
                 quote(2, 6, 14), quote(2, 8, 13),
             ],
             (3, "total"): [quote(3, 0, 14.3), quote(3, 2, 15), quote(3, 4, 16), quote(3, 6, 17)],
+            (1, "hourly"): [quote(1, 2, 3.2)],
             (2, "hourly"): [quote(2, 2, 3.5)],
             (3, "hourly"): [],
         }
@@ -78,6 +80,8 @@ class TrendDashboardTests(unittest.TestCase):
         return SimpleNamespace(x=self.view._x(BASE + minute * 60), y=self.view._y(value), x_root=100, y_root=100)
 
     def test_shared_axis_and_independent_gaps(self):
+        self.assertEqual(len(self.canvas.find_withtag("series-1")), 1)
+        self.assertEqual(len(self.canvas.find_withtag("point-1")), 3)
         self.assertEqual(len(self.canvas.find_withtag("series-2")), 2)
         self.assertEqual(len(self.canvas.find_withtag("series-3")), 1)
         second = self.canvas.find_withtag("series-2")[0]
@@ -89,6 +93,7 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertTrue(self.canvas.find_withtag("qualifier-legend"))
         self.assertIn("17:48", self.view.summary[2][1].get())
         self.assertIn("17:46", self.view.summary[3][1].get())
+        self.assertIn("17:46", self.view.summary[1][1].get())
 
     def test_five_minute_series_keeps_legacy_spacing_and_breaks_at_missing_samples(self):
         first = dict(quote(2, 8, 12), bucket=BASE + 8 * 60 + 1, cadence_seconds=chart.REFRESH_SECONDS)
@@ -124,7 +129,7 @@ class TrendDashboardTests(unittest.TestCase):
         with patch.object(chart.tk, "Menu", return_value=menu):
             self.view._open_point(self.event(0, 14.3))
         self.assertEqual(self.launch, [])
-        self.assertEqual(list(menu.items), ["打开二车商品 · ¥14.30", "打开三车商品 · ¥14.30"])
+        self.assertEqual(list(menu.items), ["打开头车商品 · ¥14.30", "打开二车商品 · ¥14.30", "打开三车商品 · ¥14.30"])
         menu.items["打开三车商品 · ¥14.30"]()
         self.view._open_point(self.event(8, 13))
         self.assertEqual(self.launch, ["https://shop.example/3/0", "https://shop.example/2/8"])
@@ -138,6 +143,7 @@ class TrendDashboardTests(unittest.TestCase):
         self.view.metric.set(chart.HOURLY_LABEL)
         self.view.reload(reset=True)
         self.assertEqual(self.view.summary[2][0].get(), "¥3.50/小时")
+        self.assertEqual(self.view.summary[1][0].get(), "¥3.20/小时")
         self.assertIn("暂无采样", self.view.summary[3][1].get())
         self.assertTrue(self.canvas.find_withtag("point-2"))
         self.assertFalse(self.canvas.find_withtag("point-3"))

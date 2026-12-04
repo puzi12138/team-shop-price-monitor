@@ -59,7 +59,7 @@ def _prepare(alert, now=None):
         raise ValueError("提醒已过期")
 
     url = public_url(str(alert.get("url") or ""))
-    tier = {"2": "二车", "3": "三车"}.get(str(alert.get("tier")))
+    tier = {"1": "头车", "2": "二车", "3": "三车"}.get(str(alert.get("tier")))
     price = Decimal(str(alert.get("price")))
     if not tier or not price.is_finite() or price < 0:
         raise ValueError("提醒的车次或价格无效")

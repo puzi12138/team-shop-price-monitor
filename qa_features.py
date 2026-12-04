@@ -177,6 +177,17 @@ class MonitorFeatureAcceptance(unittest.TestCase):
         self.assertEqual(monitor.trend(3, "total")[0]["qualifier"], "到期待核")
         self.assertEqual(len(self.fixture.notifications), 1)
 
+    def test_head_car_is_included_in_trend_and_alerts(self):
+        monitor = self.fixture.build()
+        self.fixture.store_rows = [item("HEAD1", 11.5, tier=1,
+                                         title="5x Team 头车 上车后5小时踢")]
+        self.fixture.refresh(monitor, 0)
+        self.check_points(monitor, 1, "total", [(0, "11.50", "HEAD1")])
+        self.check_points(monitor, 1, "hourly", [(0, "2.30", "HEAD1")])
+        self.assertEqual([(row["tier"], row["url"]) for row in monitor.alerts(1)],
+                         [(1, PRODUCTS + "HEAD1")])
+        self.assertEqual(self.fixture.notifications[0]["tier"], 1)
+
     def test_equal_price_with_resolved_deadline_replaces_pending_bucket_minimum(self):
         monitor = self.fixture.build()
         self.fixture.store_rows = [item("G1020", 12, title="5x Team 二车 13:00踢")]

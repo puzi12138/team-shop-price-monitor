@@ -114,3 +114,24 @@ class CatalogBackoffTests(unittest.TestCase):
                 second.result(timeout=2)
                 self.assertGreaterEqual(granted[alias] - granted[CATALOGUE], 0.07)
                 self.assertEqual(set(self.fetch.last_access), {"wzyp.cn", "www.16688.com.cn"})
+
+    def test_normal_interval_is_shorter_until_platform_reports_a_limit(self):
+        from tempfile import TemporaryDirectory
+        from monitor_core import Monitor
+
+        with TemporaryDirectory() as folder:
+            monitor = Monitor(folder, starter_shops=())
+            self.assertEqual(monitor.interval_for("wzyp.cn"), 2.5)
+            monitor.delay_host("wzyp.cn", time.time() + 60)
+            restarted = Monitor(folder, starter_shops=())
+            self.assertEqual(restarted.interval_for("wzyp.cn"), 3.0)
+
+    def test_expired_old_cooldown_does_not_force_slow_interval(self):
+        from tempfile import TemporaryDirectory
+        from monitor_core import Monitor
+
+        with TemporaryDirectory() as folder:
+            monitor = Monitor(folder, starter_shops=())
+            monitor.delay_host("wzyp.cn", time.time() - 1)
+            restarted = Monitor(folder, starter_shops=())
+            self.assertEqual(restarted.interval_for("wzyp.cn"), 2.5)

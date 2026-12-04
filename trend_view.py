@@ -1,4 +1,4 @@
-"""Compare second- and third-car minima on a shared time axis."""
+"""Compare first-, second- and third-car minima on a shared time axis."""
 
 from bisect import bisect_left, bisect_right
 from datetime import datetime, time, timedelta, timezone
@@ -27,6 +27,7 @@ GRID = "#e4ecef"
 AXIS = "#ccd9e0"
 SURFACE = "#ffffff"
 SERIES = {
+    1: {"label": "头车", "ink": "#d66b2f", "tint": "#fff4eb"},
     2: {"label": "二车", "ink": "#00756f", "tint": "#effaf7"},
     3: {"label": "三车", "ink": "#7047bc", "tint": "#f5f1fc"},
 }
@@ -161,8 +162,8 @@ class TrendView(ttk.Frame):
 
         cards = ttk.Frame(self)
         cards.pack(fill="x", pady=(0, px(11)))
-        cards.columnconfigure(0, weight=1, uniform="tier")
-        cards.columnconfigure(1, weight=1, uniform="tier")
+        for column in range(len(SERIES)):
+            cards.columnconfigure(column, weight=1, uniform="tier")
         for column, tier in enumerate(SERIES):
             self._build_summary(cards, column, tier)
 
@@ -369,14 +370,17 @@ class TrendView(ttk.Frame):
         for tier, points in markers.items():
             for point in points:
                 bucket, price, _ = point
-                other = self.series_data[2].get(bucket) if tier == 3 else None
-                overlap = other is not None and other[1] == price
+                overlap = any(other_tier != tier and
+                              (other := self.series_data[other_tier].get(bucket)) is not None and
+                              other[1] == price for other_tier in SERIES)
                 self._marker(self.canvas, tier, self._x(bucket), self._y(price), _pending(point),
                              nested=overlap, tags=("point", f"point-{tier}"))
 
     def _line(self, canvas, tier, coordinates, tags=()):
         paint = dict(fill=SERIES[tier]["ink"], width=self.px(3 if tier == 2 else 2), joinstyle="round")
-        if tier == 3:
+        if tier == 1:
+            paint["dash"] = (self.px(2), self.px(3))
+        elif tier == 3:
             paint["dash"] = (self.px(6), self.px(3))
         canvas.create_line(*(number for point in coordinates for number in point), tags=tags, **paint)
 
@@ -384,11 +388,16 @@ class TrendView(ttk.Frame):
         ink = SERIES[tier]["ink"]
         radius = self.px(6 if hovered else 5 if pending else 4)
         if nested:
-            radius = self.px(3)
+            # Draw coincident tiers as concentric markers. The outer rings
+            # preserve each tier's color when three prices are identical.
+            radius = self.px({1: 6, 2: 5, 3: 4}.get(tier, 4))
         fill, outline = (background, ink) if pending else (ink, background)
         tags += ("pending",) if pending else ()
         paint = dict(fill=fill, outline=outline, width=self.px(2) if pending and not nested else 1, tags=tags)
-        if tier == 2:
+        if tier == 1:
+            canvas.create_polygon(x, y - radius, x + radius, y + radius,
+                                  x - radius, y + radius, **paint)
+        elif tier == 2:
             canvas.create_oval(x - radius, y - radius, x + radius, y + radius, **paint)
         else:
             canvas.create_polygon(x, y - radius, x + radius, y, x, y + radius, x - radius, y, **paint)
@@ -495,9 +504,10 @@ class TrendView(ttk.Frame):
                 if compact:
                     detail = _fit_line(detail, self.axis_font, width)
                 rows.append((detail, MUTED, self.axis_font, "hover-offer"))
-            other = self.series_data[2].get(bucket) if tier == 3 else None
             self._marker(canvas, tier, x, self._y(price), _pending(point), tags=("hover",),
-                         hovered=True, nested=other is not None and other[1] == price)
+                         hovered=True, nested=any(other_tier != tier and
+                                                  (other := self.series_data[other_tier].get(bucket)) is not None and
+                                                  other[1] == price for other_tier in SERIES))
         first = None
         y = 0
         for label, color, typeface, tag in rows:

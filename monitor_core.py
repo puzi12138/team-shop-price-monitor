@@ -16,7 +16,7 @@ from catalog_rules import pricing_window, tier_for
 import market_metrics
 from portable_shops import PortableShops
 from price_source import fetch_priceai
-from public_fetch import PublicFetch, platform_host, public_url
+from public_fetch import LDXP_LIMITED_INTERVAL, LDXP_REQUEST_INTERVAL, PublicFetch, platform_host, public_url
 from shop_catalog import PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API, confirm_product, discover_shop, product_key
 from shop_import import canonical_shop, saved_merchants
 
@@ -94,7 +94,7 @@ class Monitor:
         self.db = self.folder / "monitor.sqlite3"
         self.latch = threading.Lock()
         self._closed = threading.Event()
-        self.fetch = fetch or PublicFetch(self.cooldown, self.delay_host)
+        self.fetch = fetch or PublicFetch(self.cooldown, self.delay_host, self.interval_for)
         self.clock = clock or (lambda: datetime.now(BEIJING))
         self.notifier = notifier
         self.portable = PortableShops(shop_list)
@@ -107,6 +107,8 @@ class Monitor:
                 CREATE TABLE IF NOT EXISTS sources(
                     scope TEXT PRIMARY KEY, name TEXT, message TEXT, checked_at TEXT);
                 CREATE TABLE IF NOT EXISTS cooldown(host TEXT PRIMARY KEY, until REAL);
+                CREATE TABLE IF NOT EXISTS platform_state(
+                    host TEXT PRIMARY KEY, limited INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS offers(
                     id INTEGER PRIMARY KEY, scope TEXT, url TEXT, variant TEXT, tier INTEGER,
                     title TEXT, price TEXT, currency TEXT, stock INTEGER, shop TEXT, source TEXT,
@@ -134,6 +136,15 @@ class Monitor:
                 if column not in old_columns:
                     db.execute(f"ALTER TABLE samples ADD COLUMN {column} TEXT")
             market_metrics.init_metrics(db)
+            # An inherited live cooldown is evidence of a platform response
+            # limit. Expired historical cooldowns do not slow a fresh install.
+            active_limit = any(
+                platform_host(host) == "wzyp.cn" and until > self.clock().timestamp()
+                for host, until in db.execute("SELECT host,until FROM cooldown")
+            )
+            if active_limit:
+                db.execute("INSERT INTO platform_state(host,limited) VALUES('wzyp.cn',1) "
+                           "ON CONFLICT(host) DO UPDATE SET limited=1")
             for name, url in starter_shops:
                 db.execute("INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)",
                            (url, name, "内置店铺", json.dumps({"name": name, "url": url})))
@@ -221,6 +232,16 @@ class Monitor:
         with self.connect() as db:
             db.execute("INSERT INTO cooldown VALUES (?,?) ON CONFLICT(host) DO UPDATE SET until=max(until,excluded.until)",
                        (host, until))
+            if host == "wzyp.cn" and until > self.clock().timestamp():
+                db.execute("INSERT INTO platform_state(host,limited) VALUES(?,1) "
+                           "ON CONFLICT(host) DO UPDATE SET limited=1", (host,))
+
+    def interval_for(self, host):
+        if platform_host(host) != "wzyp.cn":
+            return LDXP_REQUEST_INTERVAL
+        with self.connect() as db:
+            limited = db.execute("SELECT limited FROM platform_state WHERE host='wzyp.cn'").fetchone()
+        return LDXP_LIMITED_INTERVAL if limited and limited[0] else LDXP_REQUEST_INTERVAL
 
     def _all_shops(self):
         configured = self.portable.get()
@@ -382,7 +403,7 @@ class Monitor:
                         total_price,hourly_price) VALUES (?,?,?,?,?,?,?)""",
                                (offer_id, checked, price, currency, stock, total, hourly))
                 count += 1
-            prefix = "读取失败" if failed else f"读到 {len(rows)} 条商品，二／三车 {count} 条"
+            prefix = "读取失败" if failed else f"读到 {len(rows)} 条商品，头／二／三车 {count} 条"
             message = " · ".join([prefix] + [short_message(n) for n in notes if n])
             if supplement:
                 previous = db.execute("SELECT message FROM sources WHERE scope=?", (scope,)).fetchone()

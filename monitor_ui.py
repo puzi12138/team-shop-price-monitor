@@ -27,7 +27,7 @@ AVAILABLE = "#00625b"
 UNAVAILABLE = "#596973"
 ERROR = "#a62949"
 ALL_TIERS = "全部车次"
-TIER_VALUES = {"二车": 2, "三车": 3}
+TIER_VALUES = {"头车": 1, "二车": 2, "三车": 3}
 TIER_NAMES = {str(tier): name for name, tier in TIER_VALUES.items()}
 TREND_ALL = "全部报价"
 TREND_FILTERS = {
@@ -227,7 +227,7 @@ class DesktopMonitor:
 
     def _style(self):
         window = self.window
-        window.title("二车 · 三车价格监控")
+        window.title("头车 · 二车 · 三车价格监控")
         window.configure(background=BACKGROUND)
         self.dpi_scale = max(1, window.winfo_fpixels("1i") / 96)
         available_width = window.winfo_screenwidth()
@@ -307,7 +307,7 @@ class DesktopMonitor:
                            padding=(self._px(17), self._px(11), self._px(11), self._px(11)))
         header.pack(fill="x")
         header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="二车三车价格监控", style="Title.TLabel").grid(row=0, column=0, rowspan=2, sticky="w")
+        ttk.Label(header, text="头车 · 二车 · 三车价格监控", style="Title.TLabel").grid(row=0, column=0, rowspan=2, sticky="w")
         ttk.Label(header, textvariable=self.next_refresh, style="CardMuted.TLabel").grid(
             row=1, column=1, sticky="w", padx=(0, self._px(13)))
         ttk.Checkbutton(header, text=f"每 {REFRESH_SECONDS // 60} 分钟刷新", variable=self.automatic).grid(
@@ -373,7 +373,7 @@ class DesktopMonitor:
         filters = ttk.Frame(page)
         filters.pack(fill="x", pady=(0, self._px(8)))
         filters.columnconfigure(4, weight=1)
-        self._filter(filters, self.tier, (ALL_TIERS, "二车", "三车"), 8, 0)
+        self._filter(filters, self.tier, (ALL_TIERS, "头车", "二车", "三车"), 8, 0)
         self._filter(filters, self.source, ("全部来源", "PriceAI", "店铺"), 9, 1)
         self._filter(filters, self.stock, ("全部库存", "有货", "缺货", "库存未知"), 9, 2)
         self._filter(filters, self.trend_filter, (TREND_ALL, *TREND_FILTERS), 15, 3)
@@ -490,7 +490,7 @@ class DesktopMonitor:
         toolbar = ttk.Frame(page)
         toolbar.pack(fill="x", pady=(0, self._px(8)))
         select = ttk.Combobox(toolbar, textvariable=self.alert_tier,
-                              values=("二车", "三车", ALL_TIERS), width=8, state="readonly")
+                              values=("头车", "二车", "三车", ALL_TIERS), width=8, state="readonly")
         select.pack(side="left", padx=(0, self._px(8)))
         select.bind("<<ComboboxSelected>>", lambda _: self._reload_alerts())
         ttk.Label(toolbar, textvariable=self.alert_summary, style="Muted.TLabel").pack(side="right")

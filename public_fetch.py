@@ -15,7 +15,11 @@ from shop_catalog import PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API
 
 
 CATALOG_PAUSE_SECONDS = 90
-LDXP_REQUEST_INTERVAL = 3.0
+# Normal storefront reads can share a 2.5 second platform slot. A platform
+# response that explicitly reports a limit switches the monitor back to the
+# established 3 second spacing and keeps that safer setting across restarts.
+LDXP_REQUEST_INTERVAL = 2.5
+LDXP_LIMITED_INTERVAL = 3.0
 
 
 def platform_host(host):
@@ -58,10 +62,11 @@ def retry_after(value, fallback):
 class PublicFetch(HTTPRedirectHandler):
     limit = 8 * 1024 * 1024
 
-    def __init__(self, cooldown, configure_cooldown):
+    def __init__(self, cooldown, configure_cooldown, interval_for=None):
         super().__init__()
         self.cooldown = cooldown
         self.configure_cooldown = configure_cooldown
+        self.interval_for = interval_for or (lambda _host: LDXP_REQUEST_INTERVAL)
         self.opener = build_opener(self)
         self.last_access = {}
         self.rate_locks = {}
@@ -79,7 +84,7 @@ class PublicFetch(HTTPRedirectHandler):
             raise ValueError("店铺域名未解析到公网地址")
         # Linked storefronts use the same platform. Space catalogue, detail and redirect requests together.
         group = platform_host(host)
-        interval = LDXP_REQUEST_INTERVAL if group == "wzyp.cn" else 0.6
+        interval = self.interval_for(group) if group == "wzyp.cn" else 0.6
         with self.rate_locks_guard:
             if group not in self.rate_locks:
                 self.rate_locks[group] = Lock()

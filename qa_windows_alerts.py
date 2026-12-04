@@ -28,6 +28,8 @@ class AlertTests(unittest.TestCase):
         self.assertIn("三车", quote.title)
         self.assertIn("¥12.80", quote.title)
         self.assertIn("样本店铺", quote.body)
+        head = native._prepare(listing(tier=1, title="5x Team 头车"), now)
+        self.assertIn("头车", head.title)
         self.assertEqual(native._prepare(listing(), now).expires, (now + timedelta(minutes=20)).timestamp())
         with self.assertRaises(ValueError):
             native._prepare(listing(expires_at=now.isoformat()), now)

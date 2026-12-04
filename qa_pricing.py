@@ -150,12 +150,19 @@ class PricingWindowTests(unittest.TestCase):
     def test_classification_still_holds(self):
         for title, context, tier in (
             ("５ｘ Ｔｅａｍ　２車", "", 2),
+            ("5x Team 头车", "", 1),
+            ("Team 首车", "", 1),
+            ("5x Team 一轮", "", 1),
+            ("第一车", "", 1),
             ("３號車", "team_car_rotation", 3),
             ("三轮｜Team 5x ｜23点半踢｜谷歌邮箱", "", 3),
             ("第三轮", "team_x5", 3),
             ("二车｜三车", "", None),
             ("Gemini三车", "", None),
             ("二车", "team_x1", None),
+            ("头车二车", "", None),
+            ("头车", "team_x1", None),
+            ("不含头车", "", None),
             ("Team 5x 试用资格号 二车", "", None),
         ):
             with self.subTest(title=title):
