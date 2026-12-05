@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
+import mail_delivery
+
 
 BEIJING = timezone(timedelta(hours=8))
 REFRESH_SECONDS = 5 * 60
@@ -47,6 +49,8 @@ def init_metrics(db):
     db.execute("CREATE INDEX IF NOT EXISTS market_alert_ready ON market_alerts(state,confirmed_round,id)")
     db.execute("""CREATE INDEX IF NOT EXISTS market_alert_product ON market_alerts(product_key)
         WHERE state IN ('pending','submitting')""")
+    db.execute("CREATE INDEX IF NOT EXISTS market_alert_offer_price ON market_alerts(product_key,price)")
+    mail_delivery.init_tables(db)
 
 
 def _amount(value):
@@ -100,6 +104,10 @@ def set_alert_preferences(db, threshold, inclusive=False, enabled=True):
     db.executemany("UPDATE market_alerts SET state='closed',delivery=? WHERE id=?",
                    ((reason, record["id"]) for record in records
                     if not _meets_threshold(_amount(record["price"]), settings)))
+    if enabled:
+        mail_delivery.filter_pending(db, lambda price: _meets_threshold(_amount(price), settings))
+    else:
+        mail_delivery.cancel_pending(db, reason)
     return settings
 
 
@@ -124,9 +132,10 @@ def _expire_alerts(db, timestamp):
 def _invalidate(db, key, detail):
     db.execute("""UPDATE market_alerts SET state='closed',delivery=?
         WHERE product_key=? AND state IN ('pending','submitting')""", (detail, key))
+    mail_delivery.cancel_pending(db, detail, key)
 
 
-def _record_available(db, row, total, revision, timestamp, expiry, preferences):
+def _record_available(db, row, total, revision, timestamp, expiry, preferences, email_enabled):
     key = row["key"]
     price = format(total, ".2f")
     previous = db.execute("SELECT in_stock,price FROM market_alert_state WHERE product_key=?", (key,)).fetchone()
@@ -139,10 +148,13 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences):
 
     db.execute("""UPDATE market_alerts SET state='closed',delivery='现价已变动'
         WHERE product_key=? AND state IN ('pending','submitting') AND price<>?""", (key, price))
-    db.execute("""UPDATE market_alerts SET confirmed_round=?,expires_at=MIN(expires_at,?),
+    mail_delivery.cancel_pending(db, "现价已变动", key, other_price=price)
+    db.execute("""UPDATE market_alerts AS a SET confirmed_round=?,expires_at=MIN(expires_at,?),
         title=?,shop=?,source=?,url=?
-        WHERE product_key=? AND state IN ('pending','submitting') AND price=?""",
+        WHERE product_key=? AND price=? AND (state IN ('pending','submitting') OR EXISTS(
+            SELECT 1 FROM email_delivery e WHERE e.alert_id=a.id AND e.state IN ('pending','sending')))""",
         (revision, expiry, *_metadata(row), key, price))
+    mail_delivery.reconfirm(db, key, price, revision)
 
     threshold = preferences["threshold"].rstrip("0").rstrip(".")
     if previous is None:
@@ -155,11 +167,16 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences):
     elif total < Decimal(previous["price"]):
         reason = "降价"
     else:
-        return
-    db.execute("""INSERT INTO market_alerts
-        (product_key,tier,price,title,shop,source,url,reason,event_at,expires_at,confirmed_round)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-        (key, row["tier"], price, *_metadata(row), reason, timestamp, expiry, revision))
+        if not email_enabled or not mail_delivery.needs_initial_alert(db, key):
+            return
+        reason = None
+    event = db.execute("""INSERT INTO market_alerts
+        (product_key,tier,price,title,shop,source,url,reason,event_at,expires_at,confirmed_round,state,delivery)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (key, row["tier"], price, *_metadata(row), reason or "邮件启用后首次核实", timestamp, expiry, revision,
+         "pending" if reason else "closed", "待提交" if reason else "仅邮件"))
+    if email_enabled:
+        mail_delivery.queue_alert(db, event.lastrowid, revision, key)
 
 
 def _minimum_bucket(db, timestamp):
@@ -181,11 +198,13 @@ def finish_round(db, rows, now):
         return
     revision = db.execute("SELECT revision FROM market_round WHERE id=1").fetchone()[0]
     preferences = alert_preferences(db)
+    email_enabled = mail_delivery.enabled(db)
     bucket = _minimum_bucket(db, timestamp)
     cutoff = timestamp - HISTORY_SECONDS
     db.execute("DELETE FROM market_minimums WHERE observed_at<?", (cutoff,))
     db.execute("DELETE FROM market_alerts WHERE event_at<?", (cutoff,))
     _expire_alerts(db, timestamp)
+    mail_delivery.maintain_outbox(db, timestamp)
 
     minimums = {}
     for row in rows:
@@ -209,7 +228,7 @@ def finish_round(db, rows, now):
         qualifier = row.get("qualifier") or ""
         eligible = row["eligible"] and not qualifier
         if eligible:
-            _record_available(db, row, total, revision, timestamp, expires_at, preferences)
+            _record_available(db, row, total, revision, timestamp, expires_at, preferences, email_enabled)
         if row.get("total_eligible", eligible):
             candidates = [("total", total, qualifier)]
         else:
@@ -257,7 +276,8 @@ def _alert_payload(record):
 
 def alerts(db, tier, now):
     timestamp = now.timestamp()
-    records = db.execute("""SELECT a.*,r.revision FROM market_alerts a JOIN market_round r ON r.id=1
+    records = db.execute("""SELECT a.*,r.revision,e.state AS email_state,e.error AS email_error
+        FROM market_alerts a JOIN market_round r ON r.id=1 LEFT JOIN email_delivery e ON e.alert_id=a.id
         WHERE event_at>=? AND (? IS NULL OR tier=?) ORDER BY event_at DESC,a.id DESC""",
         (timestamp - HISTORY_SECONDS, tier, tier))
     result = []
@@ -271,6 +291,9 @@ def alerts(db, tier, now):
             record["expires_at"] <= timestamp or record["claim_at"] <= timestamp - CLAIM_SECONDS
         ):
             alert["delivery"] = "上次提交结果不明"
+        alert["email_delivery"] = mail_delivery.delivery_label(record["email_state"], expiry=record["expires_at"],
+                                                               now=timestamp)
+        alert["email_error"] = record["email_error"] or ""
         result.append(alert)
     return result
 

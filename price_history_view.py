@@ -125,9 +125,8 @@ class PriceHistoryView(ttk.Frame):
             self.table.heading(key, text=label, anchor=anchor)
             self.table.column(key, width=self.px(width), minwidth=self.px(135 if key == "title" else width),
                               anchor=anchor, stretch=key == "title")
-        self.table.tag_configure("alternate", background="#f7f9fc")
-        self.table.tag_configure("available", foreground="#0f766e")
-        self.table.tag_configure("unconfirmed", foreground="#5c6f82")
+        self.table.tag_configure("alternate", background="#F8FAF7")
+        self.table.tag_configure("unconfirmed", foreground="#586760")
         self.table.bind("<<TreeviewSelect>>", self._selection)
         self.table.bind("<Double-Button-1>", self._open_clicked)
         self.table.bind("<Return>", lambda _event: self._open_selected())
@@ -219,7 +218,8 @@ class PriceHistoryView(ttk.Frame):
     def _render_rows(self, rows, selected):
         for index, row in enumerate(rows):
             tags = ("alternate",) if index % 2 else ()
-            tags += ("available",) if row.get("stock") is True else ("unconfirmed",)
+            if row.get("stock") is not True:
+                tags += ("unconfirmed",)
             values = (row["checked_at"], TIER_NAMES.get(row.get("tier"), "—"),
                       _total(row), _price(row, "hourly_price"), row.get("title") or "—",
                       _stock_label(row.get("stock")), row.get("shop") or "—", row.get("source") or "—")

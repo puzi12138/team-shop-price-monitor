@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import threading
+import mail_delivery
 import time
 import unicodedata
 from collections import deque
@@ -95,6 +96,9 @@ class Monitor:
         self.db = self.folder / "monitor.sqlite3"
         self.latch = threading.Lock()
         self._closed = threading.Event()
+        self._mail_guard = threading.Lock()
+        self._mail_worker = None
+        self._mail_again = False
         self.fetch = fetch or PublicFetch(self.cooldown, self.delay_host, self.interval_for)
         self.clock = clock or (lambda: datetime.now(BEIJING))
         self.notifier = notifier
@@ -764,6 +768,9 @@ class Monitor:
                 self._finish_quote_round(db, quote_revision, now)
                 db.execute("DELETE FROM samples WHERE checked_at<?", (cutoff,))
                 db.execute("DELETE FROM offers WHERE checked_at<?", (cutoff,))
+                email_pending = mail_delivery.has_pending(db)
+            if email_pending:
+                self._schedule_email()
             if self.notifier:
                 market_metrics.deliver_pending(self.connect, self.notifier, self.clock)
             report("本轮结束，可查看各来源的采样状态")
@@ -775,6 +782,30 @@ class Monitor:
             if lockfile:
                 lockfile.close()
             self.latch.release()
+
+    def _schedule_email(self):
+        with self._mail_guard:
+            if self._closed.is_set():
+                return
+            if self._mail_worker is not None:
+                self._mail_again = True
+                return
+            self._mail_worker = threading.Thread(target=self._submit_email, daemon=True, name="SMTP price alerts")
+            self._mail_worker.start()
+
+    def _submit_email(self):
+        while True:
+            try:
+                mail_delivery.deliver_pending(self.connect, self.clock, self._closed.is_set)
+            except sqlite3.Error:
+                # A later round can reclaim fresh pending rows. A failed write
+                # after handoff leaves the claim to expire as an unknown result.
+                pass
+            with self._mail_guard:
+                if not self._mail_again or self._closed.is_set():
+                    self._mail_worker = None
+                    return
+                self._mail_again = False
 
     def trend(self, tier, metric):
         with self.connect() as db:
@@ -792,6 +823,22 @@ class Monitor:
     def alerts(self, tier=None):
         with self.connect() as db:
             return market_metrics.alerts(db, tier, self.clock())
+
+    def email_preferences(self):
+        with self.connect() as db:
+            return mail_delivery.preferences(db)
+
+    def set_email_preferences(self, recipient, sender, host, port, security, enabled, password=None):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return mail_delivery.configure(db, recipient, sender, host, port, security, enabled, password)
+
+    def email_status(self):
+        with self.connect() as db:
+            return mail_delivery.status(db)
+
+    def test_email(self):
+        return mail_delivery.test(self.connect)
 
     def latest(self):
         with self.connect() as db:

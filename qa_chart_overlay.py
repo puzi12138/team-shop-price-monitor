@@ -92,7 +92,12 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertEqual(self.canvas.coords(second)[:4], self.canvas.coords(third)[:4])
         self.assertEqual(self.canvas.itemcget(second, "fill"), chart.SERIES[2]["ink"])
         self.assertEqual(self.canvas.itemcget(third, "fill"), chart.SERIES[3]["ink"])
-        self.assertTrue(self.canvas.itemcget(third, "dash"))
+        self.assertFalse(self.canvas.itemcget(third, "dash"))
+        shared = self.canvas.find_withtag("shared-series")
+        self.assertEqual(len(shared), 2)
+        self.assertEqual([self.canvas.itemcget(stroke, "fill") for stroke in shared],
+                         [chart.SERIES[tier]["ink"] for tier in (2, 3)])
+        self.assertEqual(self.canvas.coords(shared[0]), self.canvas.coords(second)[:4])
         self.assertTrue(self.canvas.find_withtag("qualifier-legend"))
         self.assertIn("17:48", self.view.summary[2][1].get())
         self.assertIn("17:46", self.view.summary[3][1].get())
@@ -164,6 +169,30 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertEqual(self.view.summary[3][1].get(), "趋势记录读取失败")
         self.assertTrue(self.canvas.find_withtag("point-2"))
 
+    def test_saved_target_guide_keeps_total_price_scale(self):
+        limits = self.view.price_range
+        self.view.set_alert_target("14.50")
+        line, = self.canvas.find_withtag("alert-target")
+        label, = self.canvas.find_withtag("alert-target-label")
+        self.assertEqual(self.canvas.itemcget(label, "text"), "目标 ¥14.50")
+        self.assertTrue(self.canvas.itemcget(line, "dash"))
+        self.assertAlmostEqual(self.canvas.coords(line)[1], self.view._y(14.50))
+        self.assertEqual(self.view.price_range, limits)
+        self.view.set_alert_target(limits[1])
+        self.assertTrue(self.canvas.find_withtag("alert-target"))
+        self.view.set_alert_target("100.00")
+        self.assertFalse(self.canvas.find_withtag("alert-target"))
+        self.assertEqual(self.view.price_range, limits)
+
+        self.view.metric_buttons[chart.HOURLY_LABEL].invoke()
+        self.view.set_alert_target("3.30")
+        self.assertFalse(self.canvas.find_withtag("alert-target"))
+        self.view.metric_buttons[chart.TOTAL_LABEL].invoke()
+        self.view.set_alert_target("14.50")
+        self.assertTrue(self.canvas.find_withtag("alert-target"))
+        self.view.set_alert_target(None)
+        self.assertFalse(self.canvas.find_withtag("alert-target"))
+
     def test_period_buttons_filter_records_and_fit_the_window(self):
         self.rows[(1, "total")] = [quote(1, minute, 16) for minute in (-561, -560, -21, -20, 0, 41)]
         self.view.reload()
@@ -209,11 +238,32 @@ class TrendDashboardTests(unittest.TestCase):
         with patch.object(DecemberClock, "current", morning):
             self.view.reload()
             dates = [self.canvas.itemcget(item, "text") for item in self.canvas.find_withtag("time-tick")]
-            self.assertTrue(any(date.startswith("12-03\n") for date in dates))
-            self.assertTrue(any(date.startswith("12-04\n") for date in dates))
+            self.assertTrue(any(date.startswith("12-03 ") for date in dates))
+            self.assertTrue(any(date.startswith("12-04 ") for date in dates))
             self.view.range_buttons[chart.TODAY_LABEL].invoke()
             self.assertEqual(chart._beijing_time(self.view.full_range[0]).hour, 0)
             self.assertFalse(self.view.times)
+
+    def test_short_chart_reserves_plot_and_keeps_time_ticks_visible(self):
+        self.window.geometry("620x315")
+        self.window.update()
+        morning = DecemberClock.current.replace(day=4, hour=1, minute=20)
+        with patch.object(DecemberClock, "current", morning):
+            self.view.reload(reset=True)
+        self.assertTrue(self.view.short)
+        left, top, right, bottom = self.view.plot_bounds
+        self.assertGreaterEqual(bottom - top, 135)
+        self.assertTrue(self.canvas.find_withtag("series-1"))
+        for tick in self.canvas.find_withtag("time-tick"):
+            x1, y1, x2, y2 = self.canvas.bbox(tick)
+            self.assertLessEqual(x2, self.canvas.winfo_width())
+            self.assertLessEqual(y2, self.canvas.winfo_height())
+            self.assertGreaterEqual(x1, 0)
+            self.assertGreaterEqual(y1, bottom)
+        self.window.geometry("1010x650")
+        self.window.update()
+        self.assertFalse(self.view.short)
+        self.assertTrue(all(detail.winfo_ismapped() for _, detail in self.view.readouts))
 
     def test_long_view_keeps_extrema_and_two_series(self):
         days = 14 * 24 * 60

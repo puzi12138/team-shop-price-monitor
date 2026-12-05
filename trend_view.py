@@ -32,19 +32,21 @@ PERIODS = (
     (HISTORY_LABEL, "14天", 14 * DAY_SECONDS),
 )
 PENDING_LABEL = "到期待核"
+BACKGROUND = "#F7F7F2"
 SURFACE = "#FFFFFF"
-TEXT = "#172334"
-MUTED = "#5C6F82"
-QUIET = "#F7F9FC"
-BORDER = "#DDE4EC"
-GRID = "#E7ECF2"
-AXIS = "#CBD5E1"
-ACCENT = "#0F766E"
-ACCENT_DARK = "#115E59"
+TEXT = "#202824"
+MUTED = "#586760"
+QUIET = "#EEF2EB"
+BORDER = "#DCE3D9"
+GRID = "#E8EDE6"
+AXIS = "#C5CEC3"
+ACCENT = "#285A45"
+TARGET_STROKE = "#739780"
+SELECTED = "#E2EDE2"
 SERIES = {
-    1: {"label": "头车", "ink": "#C65D2A", "tint": "#FFF4EB"},
-    2: {"label": "二车", "ink": "#0F766E", "tint": "#EEF9F5"},
-    3: {"label": "三车", "ink": "#7351BE", "tint": "#F5F1FC"},
+    1: {"label": "头车", "ink": "#28639C"},
+    2: {"label": "二车", "ink": "#AE522D"},
+    3: {"label": "三车", "ink": "#7445A0"},
 }
 
 
@@ -65,7 +67,7 @@ def _period_bounds(period, now):
 def _price_ticks(prices, count):
     minimum, maximum = min(prices), max(prices)
     spread = maximum - minimum
-    padding = spread * .15 if spread else max(.03, abs(minimum) * .07)
+    padding = spread * .08 if spread else max(.03, abs(minimum) * .07)
     low, high = max(0, minimum - padding), maximum + padding
     guess = max(.01, (high - low) / count)
     magnitude = 10 ** floor(log10(guess))
@@ -113,6 +115,25 @@ def _continuous(points):
         yield segment
 
 
+def _shared_tracks(segments_by_tier):
+    """Combine exactly coincident edges into paths for a multicolor stroke."""
+    edges = {}
+    for tier, segments in segments_by_tier.items():
+        for segment in segments:
+            for start, end in zip(segment, segment[1:]):
+                edges.setdefault((start[:2], end[:2]), []).append(tier)
+    shared = sorted((edge, tuple(tiers)) for edge, tiers in edges.items() if len(tiers) > 1)
+    tracks, tails = [], {}
+    for (start, end), tiers in shared:
+        points = tails.pop((tiers, start), None)
+        if points is None:
+            points = [start]
+            tracks.append((tiers, points))
+        points.append(end)
+        tails[tiers, end] = points
+    return tracks
+
+
 def _adjacent(previous, point):
     width = point[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
     previous_width = previous[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
@@ -134,18 +155,9 @@ def _pending(point):
     return point[2].get("qualifier") == PENDING_LABEL
 
 
-def _fit_line(text, typeface, width):
-    if typeface.measure(text) <= width:
-        return text
-    end = len(text)
-    while end and typeface.measure(text[:end] + "…") > width:
-        end -= 1
-    return text[:end] + "…"
-
-
 class TrendView(ttk.Frame):
     def __init__(self, parent, query, px, open_url, show_quotes=None):
-        super().__init__(parent, padding=(px(12), px(12), px(12), 0))
+        super().__init__(parent, style="Trend.TFrame", padding=(px(12), px(9), px(12), px(8)))
         self.query = query
         self.px = px
         self.open_url = open_url
@@ -155,44 +167,47 @@ class TrendView(ttk.Frame):
         self.heading_font.configure(weight="bold")
         self.detail_font = self.axis_font.copy()
         self.detail_font.configure(size=9)
+        self.tick_font = self.detail_font.copy()
+        self.tick_font.configure(family="Segoe UI")
         self.chart_font = self.heading_font.copy()
-        self.chart_font.configure(size=13)
+        self.chart_font.configure(size=23)
         self.value_font = self.heading_font.copy()
-        self.value_font.configure(size=20)
+        self.value_font.configure(family="Segoe UI Semibold", size=17)
         self.metric = tk.StringVar(self, value=TOTAL_LABEL)
         self.period = tk.StringVar(self, value=DEFAULT_PERIOD)
-        self.chart_title = tk.StringVar(self)
+        self.date_range = tk.StringVar(self)
         self.caption = tk.StringVar(self)
         self.summary = {}
+        self.readouts = []
         self.full_range = (0, 0)
         self.visible_range = (0, 0)
         self.plot_bounds = None
         self.price_range = None
+        self._alert_target = None
         self.drag_from = None
         self.resize_job = None
         self.point_menu = None
         self.selection = None
         self.hover_bucket = None
+        self.compact = False
+        self.short = False
         self.errors = set()
         self.series_data = {tier: {} for tier in SERIES}
         self.times = []
         self.visible_times = []
 
         self._chart_styles()
-        cards = ttk.Frame(self)
-        cards.pack(fill="x", pady=(0, px(12)))
-        for column in range(len(SERIES)):
-            cards.columnconfigure(column, weight=1, uniform="tier")
-        for column, tier in enumerate(SERIES):
-            self._build_summary(cards, column, tier)
-
+        self._build_heading()
         panel = tk.Frame(self, background=SURFACE, highlightthickness=1, highlightbackground=BORDER)
         panel.pack(fill="both", expand=True)
         self._build_chart_controls(panel)
-        tk.Label(panel, textvariable=self.caption, background=SURFACE, foreground=MUTED).pack(
-            side="bottom", anchor="w", padx=px(15), pady=(0, px(6)))
+        self._build_readouts(panel)
+        self.footer = tk.Frame(panel, background=SURFACE)
+        self.footer.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(6)))
+        tk.Label(self.footer, textvariable=self.caption, font=self.detail_font,
+                 background=SURFACE, foreground=MUTED).pack(side="left")
         self.canvas = tk.Canvas(panel, background=SURFACE, highlightthickness=0,
-                                borderwidth=0, height=px(150))
+                                borderwidth=0, height=px(160))
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self._schedule_draw)
         self.canvas.bind("<Motion>", self._hover)
@@ -204,37 +219,58 @@ class TrendView(ttk.Frame):
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.canvas.bind("<Button-4>", self._wheel)
         self.canvas.bind("<Button-5>", self._wheel)
+        self.bind("<Configure>", self._fit_height)
         self.bind("<Destroy>", self._cancel_resize)
 
     def _chart_styles(self):
         style = ttk.Style(self)
-        style.configure("ChartFilter.TButton", width=-1, padding=(self.px(8), self.px(4)),
+        style.configure("Trend.TFrame", background=BACKGROUND)
+        style.configure("ChartFilter.TButton", width=-1, padding=(self.px(10), self.px(4)),
+                        background=SURFACE, foreground=MUTED, bordercolor=SURFACE, font=self.detail_font,
+                        lightcolor=SURFACE, darkcolor=SURFACE)
+        style.map("ChartFilter.TButton", background=[("selected", SELECTED), ("active", QUIET)],
+                  foreground=[("selected", ACCENT), ("active", TEXT)],
+                  bordercolor=[("focus", ACCENT), ("selected", SELECTED)],
+                  lightcolor=[("selected", SELECTED)], darkcolor=[("selected", SELECTED)])
+        style.configure("ChartLink.TButton", width=-1, padding=(self.px(7), self.px(3)),
+                        background=SURFACE, foreground=ACCENT, bordercolor=SURFACE, font=self.detail_font,
+                        lightcolor=SURFACE, darkcolor=SURFACE)
+        style.map("ChartLink.TButton", background=[("active", QUIET)],
+                  foreground=[("disabled", "#819087"), ("active", TEXT)],
+                  bordercolor=[("focus", ACCENT)])
+        style.configure("ChartMetric.TButton", width=-1, padding=(self.px(11), self.px(5)),
                         background=QUIET, foreground=MUTED, bordercolor=QUIET,
                         lightcolor=QUIET, darkcolor=QUIET)
-        style.map("ChartFilter.TButton", background=[("selected", ACCENT_DARK), ("active", "#E8F2F3")],
-                  foreground=[("selected", SURFACE), ("active", ACCENT_DARK)],
-                  bordercolor=[("focus", ACCENT)], lightcolor=[("selected", ACCENT_DARK)],
-                  darkcolor=[("selected", ACCENT_DARK)])
-        style.configure("ChartLink.TButton", width=-1, padding=(self.px(7), self.px(3)),
-                        background=SURFACE, foreground=ACCENT_DARK, bordercolor=SURFACE,
-                        lightcolor=SURFACE, darkcolor=SURFACE)
+        style.map("ChartMetric.TButton", background=[("selected", ACCENT), ("active", SELECTED)],
+                  foreground=[("selected", SURFACE), ("active", ACCENT)],
+                  bordercolor=[("focus", TEXT), ("selected", ACCENT)],
+                  lightcolor=[("selected", ACCENT)], darkcolor=[("selected", ACCENT)])
+        for tier, series in SERIES.items():
+            name = f"Tier{tier}.ChartLink.TButton"
+            style.configure(name, foreground=series["ink"], padding=(self.px(3), self.px(2)),
+                            font=self.heading_font)
+
+    def _build_heading(self):
+        px = self.px
+        self.heading = tk.Frame(self, background=BACKGROUND)
+        self.heading.pack(fill="x", pady=(0, px(10)))
+        title = tk.Frame(self.heading, background=BACKGROUND)
+        title.pack(side="left")
+        tk.Label(title, text="最低价走势", font=self.chart_font, background=BACKGROUND,
+                 foreground=TEXT, padx=0, pady=0).pack(anchor="w")
+        self.date_label = tk.Label(title, textvariable=self.date_range, font=self.detail_font, background=BACKGROUND,
+                                   foreground=MUTED, padx=0, pady=0)
+        self.date_label.pack(anchor="w")
+        metrics = tk.Frame(self.heading, background=QUIET, padx=px(3), pady=px(3))
+        metrics.pack(side="right")
+        self.metric_buttons = self._filters(metrics, self.metric,
+                                            ((TOTAL_LABEL, TOTAL_LABEL), (HOURLY_LABEL, HOURLY_LABEL)),
+                                            style="ChartMetric.TButton", spacing=0)
 
     def _build_chart_controls(self, panel):
         px = self.px
-        heading = tk.Frame(panel, background=SURFACE)
-        heading.pack(fill="x", padx=px(14), pady=(px(7), px(5)))
-        tk.Label(heading, textvariable=self.chart_title, font=self.chart_font,
-                 background=SURFACE, foreground=TEXT).pack(side="left")
-        if self.show_quotes is not None:
-            ttk.Button(heading, text="查看报价 →", style="ChartLink.TButton",
-                       command=self._show_quotes).pack(side="right", padx=(px(8), 0))
-        metrics = tk.Frame(heading, background=SURFACE)
-        metrics.pack(side="right")
-        self.metric_buttons = self._filters(metrics, self.metric,
-                                            ((TOTAL_LABEL, TOTAL_LABEL), (HOURLY_LABEL, HOURLY_LABEL)))
-
         controls = tk.Frame(panel, background=SURFACE)
-        controls.pack(fill="x", padx=px(14), pady=(0, px(3)))
+        controls.pack(fill="x", padx=px(14), pady=(px(6), px(2)))
         controls.columnconfigure(0, weight=1)
         filters = tk.Frame(controls, background=SURFACE)
         filters.grid(row=0, column=0, sticky="w")
@@ -246,9 +282,12 @@ class TrendView(ttk.Frame):
         zoom.grid(row=0, column=1, sticky="e")
         self.zoom_in_button = ttk.Button(zoom, text="放大", style="ChartLink.TButton", command=lambda: self._zoom(.5))
         self.zoom_out_button = ttk.Button(zoom, text="缩小", style="ChartLink.TButton", command=lambda: self._zoom(2))
-        self.reset_button = ttk.Button(zoom, text="恢复范围", style="ChartLink.TButton", command=self._reset)
+        self.reset_button = ttk.Button(zoom, text="还原", style="ChartLink.TButton", command=self._reset)
         for button in (self.zoom_in_button, self.zoom_out_button, self.reset_button):
             button.pack(side="left")
+        if self.show_quotes is not None:
+            ttk.Button(zoom, text="全部报价 ↗", style="ChartLink.TButton",
+                       command=self._show_quotes).pack(side="left", padx=(px(7), 0))
 
         def arrange(event):
             use_picker = event.width < filters.winfo_reqwidth() + zoom.winfo_reqwidth() + px(8)
@@ -261,43 +300,88 @@ class TrendView(ttk.Frame):
 
         controls.bind("<Configure>", arrange)
 
-    def _filters(self, parent, variable, choices):
+    def _fit_height(self, event):
+        px = self.px
+        compact = event.height < px(475)
+        short = event.height < px(355)
+        if (compact, short) == (self.compact, self.short):
+            return
+        self.compact, self.short = compact, short
+        if short:
+            title_size, heading_gap, readout_padding = 15, 4, 3
+        elif compact:
+            title_size, heading_gap, readout_padding = 17, 7, 5
+        else:
+            title_size, heading_gap, readout_padding = 23, 10, 7
+        padding = (9, 5, 9, 4) if short else (12, 9, 12, 8)
+        self.configure(padding=tuple(map(px, padding)))
+        self.heading.pack_configure(pady=(0, px(heading_gap)))
+        self.chart_font.configure(size=title_size)
+        self.value_font.configure(size=13 if compact else 17)
+        for content, detail in self.readouts:
+            content.configure(pady=px(readout_padding))
+            if short:
+                detail.grid_remove()
+            else:
+                detail.grid()
+        if compact:
+            self.date_label.pack_forget()
+            self.footer.pack_forget()
+        else:
+            self.date_label.pack(anchor="w")
+            self.footer.pack(before=self.canvas, side="bottom", fill="x",
+                             padx=px(16), pady=(0, px(6)))
+        self._schedule_draw(event)
+
+    def _filters(self, parent, variable, choices, *, style="ChartFilter.TButton", spacing=2):
         def choose(value):
             variable.set(value)
             self.reload(reset=True)
 
         buttons = {}
         for value, text in choices:
-            button = ttk.Button(parent, text=text, style="ChartFilter.TButton",
+            button = ttk.Button(parent, text=text, style=style,
                                 command=lambda selected=value: choose(selected))
-            button.pack(side="left", padx=(0, self.px(3)))
+            button.pack(side="left", padx=(0, self.px(spacing)))
             buttons[value] = button
         return buttons
 
-    def _build_summary(self, cards, column, tier):
+    def _build_readouts(self, panel):
+        px = self.px
+        strip = tk.Frame(panel, background=SURFACE, padx=px(5))
+        strip.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(3)))
+        tk.Frame(strip, background=BORDER, height=1).grid(row=0, column=0, columnspan=5, sticky="ew")
+        for index, tier in enumerate(SERIES):
+            column = index * 2
+            strip.columnconfigure(column, weight=1, uniform="tier")
+            self._build_summary(strip, column, tier)
+            if index < len(SERIES) - 1:
+                tk.Frame(strip, background=BORDER, width=1).grid(row=1, column=column + 1, sticky="ns",
+                                                                pady=px(6))
+
+    def _build_summary(self, strip, column, tier):
         px, style = self.px, SERIES[tier]
-        ink, tint = style["ink"], style["tint"]
-        card = tk.Frame(cards, background=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        card.grid(row=0, column=column, sticky="ew", padx=(0, px(9) if column < len(SERIES) - 1 else 0))
-        tk.Frame(card, height=px(2), background=ink).pack(fill="x")
-        content = tk.Frame(card, background=SURFACE, padx=px(10), pady=px(5))
-        content.pack(fill="x")
+        content = tk.Frame(strip, background=SURFACE, padx=px(7), pady=px(7))
+        content.grid(row=1, column=column, sticky="ew")
         content.columnconfigure(1, weight=1)
-        glyph = tk.Canvas(content, width=px(27), height=px(20), borderwidth=0, highlightthickness=0,
-                          background=tint)
-        glyph.grid(row=0, column=0, sticky="w", padx=(0, px(7)))
-        self._line(glyph, tier, [(px(3), px(10)), (px(24), px(10))])
-        self._marker(glyph, tier, px(14), px(10), False, background=tint)
-        tk.Label(content, text=style["label"], font=self.heading_font, background=SURFACE,
-                 foreground=TEXT).grid(row=0, column=1, sticky="w")
-        if self.show_quotes is not None:
-            ttk.Button(content, text="报价 →", style="ChartLink.TButton",
-                       command=lambda: self._show_quotes(tier)).grid(row=0, column=2, sticky="e")
+        glyph = tk.Canvas(content, width=px(12), height=px(14), borderwidth=0, highlightthickness=0,
+                          background=SURFACE)
+        glyph.grid(row=0, column=0, sticky="w", padx=(0, px(4)))
+        self._marker(glyph, tier, px(6), px(7), False)
+        if self.show_quotes is None:
+            label = tk.Label(content, text=style["label"], font=self.heading_font, background=SURFACE,
+                             foreground=style["ink"], padx=0, pady=0)
+        else:
+            label = ttk.Button(content, text=f"{style['label']} ↗", style=f"Tier{tier}.ChartLink.TButton",
+                               command=lambda: self._show_quotes(tier))
+        label.grid(row=0, column=1, sticky="w")
         value, detail = tk.StringVar(content), tk.StringVar(content)
         tk.Label(content, textvariable=value, font=self.value_font, background=SURFACE,
-                 foreground=ink).grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(1), 0))
-        tk.Label(content, textvariable=detail, font=self.detail_font, background=SURFACE, foreground=MUTED).grid(
-            row=2, column=0, columnspan=3, sticky="w")
+                 foreground=TEXT, padx=0, pady=0).grid(row=0, column=2, sticky="e")
+        detail_label = tk.Label(content, textvariable=detail, font=self.detail_font,
+                                background=SURFACE, foreground=MUTED, padx=0, pady=0)
+        detail_label.grid(row=1, column=1, columnspan=2, sticky="w")
+        self.readouts.append((content, detail_label))
         self.summary[tier] = (value, detail)
 
     def _metric(self):
@@ -309,6 +393,13 @@ class TrendView(ttk.Frame):
 
     def _show_quotes(self, tier=None):
         self.show_quotes(tier, self._metric())
+
+    def set_alert_target(self, value=None):
+        """Refresh the guide using the saved total-price threshold, or hide it."""
+        target = None if value is None else float(value)
+        if target != self._alert_target:
+            self._alert_target = target
+            self._draw()
 
     def reload(self, reset=False):
         metric = self._metric()
@@ -335,7 +426,6 @@ class TrendView(ttk.Frame):
             self.visible_range = self.full_range
         else:
             self.visible_range = self._bounded(*old_view)
-        self.chart_title.set("最低每小时估价（元/小时）" if metric == "hourly" else "最低总价（元）")
         for variable, buttons in ((self.metric, self.metric_buttons), (self.period, self.range_buttons)):
             for value, button in buttons.items():
                 button.state(["selected" if value == variable.get() else "!selected"])
@@ -374,48 +464,58 @@ class TrendView(ttk.Frame):
         canvas.delete("all")
         self.hover_bucket = None
         self.plot_bounds = None
-        if width < self.px(240) or height < self.px(92) or self.selection is None:
+        if self.selection is None or width < self.px(240) or height < self.px(69):
             return
         start, end = self.visible_range
+        start_date, end_date = _beijing_time(start), _beijing_time(end)
+        end_label = end_date.strftime("%H:%M" if end_date.date() == start_date.date() else "%m/%d %H:%M")
+        self.date_range.set(f"{start_date:%m/%d %H:%M}  —  {end_label}")
         self.visible_times = self.times[bisect_left(self.times, start):bisect_right(self.times, end)]
         visible = {tier: [points[bucket] for bucket in self.visible_times if bucket in points]
                    for tier, points in self.series_data.items()}
         prices = [point[1] for points in visible.values() for point in points]
         pending = any(_pending(point) for points in visible.values() for point in points)
-        top = self.px(28 if pending else 16)
-        right, bottom = width - self.px(31), height - self.px(36)
-        tick_spacing = max(self.px(30), self.axis_font.metrics("linespace") + self.px(10))
+        top = self.px(20 if self.compact else 23)
+        right = width - self.px(28)
+        bottom = height - self.tick_font.metrics("linespace") - self.px(11)
+        tick_spacing = max(self.px(26), self.tick_font.metrics("linespace") + self.px(7))
         interval_count = max(1, min(6, (bottom - top) // tick_spacing))
         ticks = _price_ticks(prices, interval_count) if prices else []
         ylabels = [f"{value:,.2f}".rstrip("0").rstrip(".") for value in ticks]
-        label_width = max((self.axis_font.measure(label) for label in ylabels), default=0)
-        left = max(self.px(58), label_width + self.px(19))
+        label_width = max((self.tick_font.measure(label) for label in ylabels), default=0)
+        left = max(self.px(48), label_width + self.px(24))
         self.plot_bounds = (left, top, right, bottom)
         self.price_range = (ticks[0], ticks[-1]) if ticks else (0, 1)
-        if pending:
-            x, y = right, self.px(14)
-            canvas.create_text(x, y, anchor="e", fill=MUTED, font=self.axis_font,
-                               text=f"○  {PENDING_LABEL}", tags=("qualifier-legend",))
-        self._draw_time_axis()
+        canvas.create_text(self.px(17), self.px(9), anchor="w", fill=MUTED,
+                           font=self.detail_font, text="元 / 小时" if self._metric() == "hourly" else "元")
+        legend = f"○  {PENDING_LABEL}" if pending else ""
+        if self.compact:
+            legend = "  ·  ".join(filter(None, ("北京时间", legend)))
+        canvas.create_text(right, self.px(9), anchor="e", fill=MUTED, font=self.detail_font,
+                           text=legend, tags=("qualifier-legend",) if pending else ())
         for price, label in zip(ticks, ylabels):
             y = self._y(price)
             canvas.create_line(left, y, right, y, fill=GRID)
-            canvas.create_text(left - self.px(9), y, anchor="e", fill=MUTED,
-                               font=self.axis_font, text=label, tags=("price-tick",))
+            canvas.create_text(left - self.px(11), y, anchor="e", fill=MUTED,
+                               font=self.tick_font, text=label, tags=("price-tick",))
         canvas.create_line(left, bottom, right, bottom, fill=AXIS)
+        self._draw_time_axis()
         if prices:
+            self._draw_alert_target()
             self._draw_series(visible)
         else:
             x, y = (left + right) / 2, (top + bottom) / 2
             message = "所选时段暂无最低价记录" if not self.errors else "趋势记录暂不可读"
             canvas.create_text(x, y - self.px(9), text=message, justify="center", fill=TEXT,
                                font=self.heading_font, width=right - left - self.px(20))
-            if self.selection[1] != HISTORY_LABEL and not self.errors:
+            if self.selection[1] != HISTORY_LABEL and not self.errors and bottom - top >= self.px(55):
                 canvas.create_text(x, y + self.px(13), text="切换到 14 天可查看更早的记录",
-                                   fill=MUTED, font=self.axis_font)
+                                   fill=MUTED, font=self.detail_font)
         caption = "北京时间"
         if prices:
-            caption += "  ·  滚轮缩放 / 拖动平移  ·  双击数据点打开商品"
+            caption += "  ·  滚轮缩放  ·  双击打开商品"
+            if width >= self.px(630):
+                caption = "北京时间  ·  滚轮缩放  ·  拖动平移  ·  双击数据点打开商品"
         self.caption.set(caption)
         view_width = end - start
         full_width = self.full_range[1] - self.full_range[0]
@@ -423,8 +523,24 @@ class TrendView(ttk.Frame):
         self.zoom_out_button.configure(state="normal" if view_width < full_width else "disabled")
         self.reset_button.configure(state="normal" if self.visible_range != self.full_range else "disabled")
 
+    def _draw_alert_target(self):
+        target = self._alert_target
+        low, high = self.price_range
+        if self._metric() != "total" or target is None or not low <= target <= high:
+            return
+        canvas, px = self.canvas, self.px
+        left, top, right, _ = self.plot_bounds
+        y = self._y(target)
+        canvas.create_line(left, y, right, y, fill=TARGET_STROKE, dash=(px(4), px(4)),
+                           width=px(1), tags=("alert-target",))
+        gap = px(3)
+        below = y - top < self.detail_font.metrics("linespace") + gap
+        label_y = y + gap if below else y - gap
+        canvas.create_text(right - px(4), label_y, anchor="ne" if below else "se", fill=ACCENT,
+                           font=self.detail_font, text=f"目标 ¥{target:,.2f}", tags=("alert-target-label",))
+
     def _draw_time_axis(self):
-        left, top, right, bottom = self.plot_bounds
+        left, _, right, bottom = self.plot_bounds
         start, end = self.visible_range
         count = max(2, (right - left) // self.px(105))
         minimum_step = (end - start) / count
@@ -434,37 +550,47 @@ class TrendView(ttk.Frame):
         if step >= DAY_SECONDS:
             pattern = "%m-%d"
         elif crosses_midnight:
-            pattern = "%m-%d\n%H:%M"
+            pattern = "%m-%d  %H:%M"
         else:
             pattern = "%H:%M"
         for stamp in range(first, floor(end) + 1, step):
             x = self._x(stamp)
-            self.canvas.create_line(x, top, x, bottom, fill=QUIET)
-            self.canvas.create_text(x, bottom + self.px(7), anchor="n", fill=MUTED, justify="center",
-                                    font=self.axis_font, text=_beijing_time(stamp).strftime(pattern),
-                                    tags=("time-tick",))
+            self.canvas.create_line(x, bottom, x, bottom + self.px(4), fill=AXIS)
+            label = _beijing_time(stamp).strftime(pattern)
+            inset = self.tick_font.measure(label) / 2 + self.px(3)
+            label_x = max(inset, min(x, self.canvas.winfo_width() - inset))
+            self.canvas.create_text(label_x, bottom + self.px(7), anchor="n", fill=MUTED,
+                                    font=self.tick_font, text=label, tags=("time-tick",))
 
     def _draw_series(self, visible):
         markers = {}
         left, _, right, _ = self.plot_bounds
+        segments_by_tier = {tier: list(_continuous(points)) for tier, points in visible.items()}
         for tier, points in visible.items():
             show_each = len(points) <= max(12, (right - left) / self.px(18))
             selected = []
-            for segment in _continuous(points):
+            last_pending_x = -float("inf")
+            for segment in segments_by_tier[tier]:
                 if len(segment) > 1:
-                    coordinates = [(self._x(point[0]), self._y(point[1])) for point in segment]
-                    if len(coordinates) > self.canvas.winfo_width():
-                        coordinates = _compress_segment(coordinates, self.px(3))
+                    coordinates = self._screen_path(segment)
                     self._line(self.canvas, tier, coordinates, tags=("series", f"series-{tier}"))
                 if show_each or len(segment) == 1:
                     selected.extend(segment)
                 else:
                     for pending, group in groupby(segment, _pending):
                         if pending:
-                            selected.append(next(group))
+                            first = next(group)
+                            x = self._x(first[0])
+                            if x - last_pending_x >= self.px(88):
+                                selected.append(first)
+                                last_pending_x = x
             if points and not show_each and (not selected or selected[-1] != points[-1]):
                 selected.append(points[-1])
             markers[tier] = selected
+        for tiers, points in _shared_tracks(segments_by_tier):
+            path = self._screen_path(points)
+            for tier, outside in zip(tiers, reversed(range(len(tiers)))):
+                self._line(self.canvas, tier, path, width=2 + 1.65 * outside, tags=("shared-series",))
         for tier, points in markers.items():
             occupied = set()
             pixel = self.px(3)
@@ -481,31 +607,31 @@ class TrendView(ttk.Frame):
                 self._marker(self.canvas, tier, x, y, _pending(point),
                              nested=overlap, tags=("point", f"point-{tier}"))
 
-    def _line(self, canvas, tier, coordinates, tags=()):
-        paint = dict(fill=SERIES[tier]["ink"], width=self.px(3 if tier == 2 else 2), joinstyle="round")
-        if tier == 1:
-            paint["dash"] = (self.px(2), self.px(3))
-        elif tier == 3:
-            paint["dash"] = (self.px(6), self.px(3))
-        canvas.create_line(*(number for point in coordinates for number in point), tags=tags, **paint)
+    def _screen_path(self, points):
+        coordinates = [(self._x(point[0]), self._y(point[1])) for point in points]
+        if len(coordinates) > self.canvas.winfo_width():
+            coordinates = _compress_segment(coordinates, self.px(3))
+        return coordinates
+
+    def _line(self, canvas, tier, coordinates, *, width=2, tags=()):
+        canvas.create_line(*(number for point in coordinates for number in point), tags=tags,
+                           fill=SERIES[tier]["ink"], width=self.px(width),
+                           capstyle="round", joinstyle="round")
 
     def _marker(self, canvas, tier, x, y, pending, tags=(), *, hovered=False, nested=False, background=SURFACE):
         ink = SERIES[tier]["ink"]
-        radius = self.px(6 if hovered else 5 if pending else 4)
+        radius = self.px(5.5 if hovered else 4.5 if pending else 3.5)
         if nested:
-            # Draw coincident tiers as concentric markers. The outer rings
-            # preserve each tier's color when three prices are identical.
-            radius = self.px({1: 6, 2: 5, 3: 4}.get(tier, 4))
+            radius = self.px({1: 7.5, 2: 5.5, 3: 3.5}[tier])
         fill, outline = (background, ink) if pending else (ink, background)
         tags += ("pending",) if pending else ()
-        paint = dict(fill=fill, outline=outline, width=self.px(2) if pending and not nested else 1, tags=tags)
-        if tier == 1:
-            canvas.create_polygon(x, y - radius, x + radius, y + radius,
-                                  x - radius, y + radius, **paint)
-        elif tier == 2:
+        paint = dict(fill=fill, outline=outline, width=self.px(1.65) if pending and not nested else 1, tags=tags)
+        if tier == 1 or nested:
             canvas.create_oval(x - radius, y - radius, x + radius, y + radius, **paint)
-        else:
+        elif tier == 2:
             canvas.create_polygon(x, y - radius, x + radius, y, x, y + radius, x - radius, y, **paint)
+        else:
+            canvas.create_rectangle(x - radius, y - radius, x + radius, y + radius, **paint)
 
     def _x(self, timestamp):
         left, _, right, _ = self.plot_bounds
@@ -593,7 +719,7 @@ class TrendView(ttk.Frame):
         compact = canvas.winfo_height() < px(225)
         x = self._x(bucket)
         _, top, _, bottom = self.plot_bounds
-        canvas.create_line(x, top, x, bottom, fill="#889AAF", dash=(3, 4), tags=("hover",))
+        canvas.create_line(x, top, x, bottom, fill="#87968B", dash=(3, 4), tags=("hover",))
         rows = [(_beijing_time(bucket).strftime("%m-%d %H:%M · 北京时间"), TEXT, self.heading_font, "hover-time")]
         for tier, style in SERIES.items():
             point = self.series_data[tier].get(bucket)
@@ -609,10 +735,8 @@ class TrendView(ttk.Frame):
             title = " ".join(str(row.get("title") or "").split())
             if len(title) > 46:
                 title = title[:45] + "…"
-            if place or title:
+            if not compact and (place or title):
                 detail = " · ".join(filter(None, (place, title)))
-                if compact:
-                    detail = _fit_line(detail, self.axis_font, width)
                 rows.append((detail, MUTED, self.axis_font, "hover-offer"))
             self._marker(canvas, tier, x, self._y(price), _pending(point), tags=("hover",),
                          hovered=True, nested=any(other_tier != tier and
