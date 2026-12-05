@@ -38,6 +38,7 @@ PERIODS = (
     (HISTORY_LABEL, "14天", 14 * DAY_SECONDS),
 )
 PENDING_LABEL = "到期待核"
+NO_RECORD = "暂无记录"
 BACKGROUND = "#F4F6FA"
 SURFACE = "#FFFFFF"
 TEXT = "#15253B"
@@ -49,10 +50,10 @@ AXIS = "#C5D1E0"
 ACCENT = "#284F9B"
 SELECTED = "#E1EAFB"
 SERIES = {
-    1: {"label": "头车", "glyph": "●", "ink": "#2B5BC2", "tint": "#EDF3FC", "guide": "#91A9DC"},
-    2: {"label": "二车", "glyph": "◆", "ink": "#B25327", "tint": "#FBF2EC", "guide": "#C9A591"},
-    3: {"label": "三车", "glyph": "■", "ink": "#7443A0", "tint": "#F5EFFA", "guide": "#B39ACB"},
-    4: {"label": "Plus", "glyph": "▲", "ink": "#147C69", "tint": "#EAF7F4", "guide": "#89BEB4"},
+    1: {"label": "头车", "glyph": "●", "ink": "#2B5BC2", "tint": "#EDF3FC", "guide": "#91A9DC", "gap": "#6487D0"},
+    2: {"label": "二车", "glyph": "◆", "ink": "#B25327", "tint": "#FBF2EC", "guide": "#C9A591", "gap": "#C48566"},
+    3: {"label": "三车", "glyph": "■", "ink": "#7443A0", "tint": "#F5EFFA", "guide": "#B39ACB", "gap": "#9E79BB"},
+    4: {"label": "Plus", "glyph": "▲", "ink": "#147C69", "tint": "#EAF7F4", "guide": "#89BEB4", "gap": "#579F92"},
 }
 ALL_CURVES = "全部曲线"
 TEAM_CURVES = "Team 曲线"
@@ -144,12 +145,34 @@ def _shared_tracks(segments_by_tier):
     return tracks
 
 
+def _sample_window(point):
+    cadence = point[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
+    start = point[0] // cadence * cadence
+    return start, start + cadence
+
+
 def _adjacent(previous, point):
-    width = point[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
-    previous_width = previous[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
-    start = point[0] // width * width
-    previous_end = (previous[0] // previous_width + 1) * previous_width
-    return start == previous_end
+    # During a cadence change a legacy bin may overlap the next recording.
+    return _sample_window(point)[0] <= _sample_window(previous)[1]
+
+
+def _shared_gaps(visible):
+    windows = sorted({_sample_window(point) for points in visible.values() for point in points})
+    gaps = []
+    covered_until = None
+    for start, end in windows:
+        if covered_until is None:
+            covered_until = end
+            continue
+        if start > covered_until:
+            gaps.append((covered_until, start))
+        covered_until = max(covered_until, end)
+    return gaps
+
+
+def _in_gap(gaps, timestamp):
+    previous = bisect_right(gaps, (timestamp, float("inf"))) - 1
+    return previous >= 0 and timestamp < gaps[previous][1]
 
 
 def _row_time(point):
@@ -217,6 +240,8 @@ class TrendView(ttk.Frame):
         self.series_data = {tier: {} for tier in SERIES}
         self.times = []
         self.visible_times = []
+        self.shared_gaps = []
+        self.series_gaps = {}
 
         self._chart_styles()
         self._build_heading()
@@ -499,9 +524,14 @@ class TrendView(ttk.Frame):
     def _update_summary(self, tier, now):
         value, detail = self.summary[tier]
         observations = self.series_data[tier]
+        self.readouts[tier].number.configure(foreground=TEXT if observations else MUTED)
         if not observations:
-            value.set("—")
-            detail.set("趋势记录读取失败" if tier in self.errors else "所选时段暂无采样")
+            if tier in self.errors:
+                value.set("—")
+                detail.set("趋势记录读取失败")
+            else:
+                value.set(NO_RECORD)
+                detail.set("")
             return
         point = observations[max(observations)]
         sampled = _row_time(point)
@@ -530,6 +560,8 @@ class TrendView(ttk.Frame):
         self._series_image = None
         self.hover_bucket = None
         self.plot_bounds = None
+        self.shared_gaps = []
+        self.series_gaps = {}
         if self.selection is None or width < self.px(240) or height < self.px(69):
             return
         start, end = self.visible_range
@@ -541,8 +573,17 @@ class TrendView(ttk.Frame):
                           if bucket in self.series_data[tier]] for tier in active}
         prices = [point[1] for points in visible.values() for point in points]
         pending = any(_pending(point) for points in visible.values() for point in points)
+        self.shared_gaps = _shared_gaps(visible)
         top = self.px(21 if self.short else 28)
         bottom = height - self.tick_font.metrics("linespace") - self.px(11)
+        gap_label_space = self.detail_font.metrics("linespace") + self.px(3)
+        gap_label_width = self.detail_font.measure(NO_RECORD) + self.px(18)
+        if bottom - top < self.px(135) + gap_label_space or not any(
+            (gap_end - gap_start) * (width - self.px(110)) >= (end - start) * gap_label_width
+            for gap_start, gap_end in self.shared_gaps
+        ):
+            gap_label_space = 0
+        top += gap_label_space
         tick_spacing = max(self.px(26), self.tick_font.metrics("linespace") + self.px(7))
         interval_count = max(1, min(6, (bottom - top) // tick_spacing))
         ticks = _price_ticks(prices, interval_count) if prices else []
@@ -576,28 +617,55 @@ class TrendView(ttk.Frame):
         if prices:
             self._draw_alert_targets(guides, bool(label_room))
             self._draw_series(visible)
+            self._draw_gap_labels(gap_label_space, gap_label_width)
             if self.drag_from is None:
                 self._series_image = paint_series(canvas, self.plot_bounds, (
-                    "plot-guide", "alert-target", "series", "shared-series", "point"
+                    "plot-guide", "alert-target", "series-gap", "series", "shared-series", "point"
                 ), margin=self.px(13))
         else:
             x, y = (left + right) / 2, (top + bottom) / 2
             errors = any(tier in self.errors for tier in active)
-            no_data = f"{SERIES[active[0]]['label']}在所选时段暂无采样" if len(active) == 1 else "所选时段暂无最低价记录"
-            message = "趋势记录暂不可读" if errors else no_data
+            message = "趋势记录暂不可读" if errors else NO_RECORD
             canvas.create_text(x, y, text=message, justify="center", fill=TEXT,
-                               font=self.heading_font, width=right - left - self.px(20))
-        caption = "点击价格卡可聚焦曲线"
-        if width >= self.px(520) and prices:
-            caption += "  ·  滚轮缩放  ·  双击数据点打开商品"
-        if guides and width >= self.px(625):
-            caption += "  ·  虚线为目标价"
-        self.caption.set(caption)
+                               font=self.heading_font, width=right - left - self.px(20), tags=("chart-empty",))
+        hints = []
+        if any(self.series_gaps.values()):
+            hints.append("彩色虚线连接无记录时段")
+        if guides:
+            hints.append("点线为目标价")
+        hints.append("点击价格卡可聚焦曲线")
+        if prices:
+            hints.extend(("滚轮缩放", "双击数据点打开商品"))
+        while len(hints) > 1 and self.detail_font.measure("  ·  ".join(hints)) > width - self.px(34):
+            hints.pop()
+        self.caption.set("  ·  ".join(hints))
         view_width = end - start
         full_width = self.full_range[1] - self.full_range[0]
         self.zoom_in_button.configure(state="normal" if view_width > MIN_VIEW_SECONDS else "disabled")
         self.zoom_out_button.configure(state="normal" if view_width < full_width else "disabled")
         self.reset_button.configure(state="normal" if self.visible_range != self.full_range else "disabled")
+
+    def _draw_gap_labels(self, label_space, label_width):
+        _, top, _, bottom = self.plot_bounds
+        start, end = self.visible_range
+        half_height = self.detail_font.metrics("linespace") / 2 + self.px(2)
+        margin = half_height + self.px(4)
+        drawing_tags = {"alert-target", "series-gap", "series", "shared-series", "point"}
+        for gap_start, gap_end in self.shared_gaps:
+            left = self._x(max(start, gap_start))
+            right = self._x(min(end, gap_end))
+            if right - left < label_width:
+                continue
+            x = (left + right) / 2
+            rows = (top - label_space / 2,) if label_space else (top + margin, bottom - margin)
+            for y in rows:
+                overlapping = self.canvas.find_overlapping(x - label_width / 2, y - half_height,
+                                                          x + label_width / 2, y + half_height)
+                if any(drawing_tags.intersection(self.canvas.gettags(item)) for item in overlapping):
+                    continue
+                self.canvas.create_text(x, y, fill=MUTED, font=self.detail_font,
+                                        text=NO_RECORD, tags=("gap-label",))
+                break
 
     def _target_groups(self):
         if self._metric() != "total":
@@ -627,7 +695,7 @@ class TrendView(ttk.Frame):
         previous_y = first_y - gap
         for index, (target, label, stroke, ink) in enumerate(guides):
             y = self._y(target)
-            canvas.create_line(left, y, right, y, fill=stroke, dash=(px(4), px(4)),
+            canvas.create_line(left, y, right, y, fill=stroke, dash=(px(1), px(4)),
                                width=px(1), tags=("alert-target",))
             if show_labels:
                 available_y = last_y - gap * (len(guides) - index - 1)
@@ -667,6 +735,20 @@ class TrendView(ttk.Frame):
     def _draw_series(self, visible):
         markers = {}
         segments_by_tier = {tier: list(_continuous(points)) for tier, points in visible.items()}
+        bridges = {
+            tier: [(earlier[-1], later[0]) for earlier, later in zip(segments, segments[1:])]
+            for tier, segments in segments_by_tier.items()
+        }
+        for tier, pairs in bridges.items():
+            self.series_gaps[tier] = [(_sample_window(first)[1], _sample_window(last)[0])
+                                     for first, last in pairs]
+            for pair in pairs:
+                self._line(self.canvas, tier, self._screen_path(pair), width=1.4, gap=True,
+                           tags=("series-gap", f"series-gap-{tier}"))
+        for tiers, points in _shared_tracks(bridges):
+            path = self._screen_path(points)
+            for tier, outside in zip(tiers, reversed(range(len(tiers)))):
+                self._line(self.canvas, tier, path, width=1.4 + outside, gap=True, tags=("series-gap",))
         for tier, points in visible.items():
             selected, previous_marker_x = [], -float("inf")
             previous_pending_x = -float("inf")
@@ -718,9 +800,10 @@ class TrendView(ttk.Frame):
             coordinates = _compress_segment(coordinates, self.px(3))
         return coordinates
 
-    def _line(self, canvas, tier, coordinates, *, width=2, tags=()):
+    def _line(self, canvas, tier, coordinates, *, width=2, gap=False, tags=()):
         canvas.create_line(*(number for point in coordinates for number in point), tags=tags,
-                           fill=SERIES[tier]["ink"], width=self.px(width),
+                           fill=SERIES[tier]["gap" if gap else "ink"], width=max(1, self.px(width)),
+                           dash=(self.px(7), self.px(5)) if gap else (),
                            capstyle="round", joinstyle="round")
 
     def _marker(self, canvas, tier, x, y, pending, tags=(), *, hovered=False, nested=False, background=SURFACE):
@@ -744,6 +827,16 @@ class TrendView(ttk.Frame):
         left, _, right, _ = self.plot_bounds
         start, end = self.visible_range
         return left + (timestamp - start) * (right - left) / (end - start)
+
+    def _timestamp_at_x(self, x):
+        left, _, right, _ = self.plot_bounds
+        start, end = self.visible_range
+        return start + (x - left) * (end - start) / (right - left)
+
+    def _hits_sample_x(self, x, bucket):
+        sample_x = self._x(bucket)
+        # Tk supplies integer screen coordinates even when a point lies between pixels.
+        return x == sample_x or x == round(sample_x)
 
     def _y(self, price):
         _, top, _, bottom = self.plot_bounds
@@ -804,11 +897,12 @@ class TrendView(ttk.Frame):
         radius = self.px(16)
         if not (left - radius <= x <= right + radius and top - radius <= y <= bottom + radius):
             return None
-        start, end = self.visible_range
-        moment = start + (x - left) * (end - start) / (right - left)
+        moment = self._timestamp_at_x(x)
         index = bisect_left(self.visible_times, moment)
         candidates = self.visible_times[max(index - 1, 0):index + 1]
         bucket = min(candidates, key=lambda value: abs(moment - value))
+        if _in_gap(self.shared_gaps, moment) and not self._hits_sample_x(x, bucket):
+            return None
         return bucket if abs(self._x(bucket) - x) <= radius else None
 
     def _clear_hover(self, _=None):
@@ -816,27 +910,35 @@ class TrendView(ttk.Frame):
         self.hover_bucket = None
 
     def _hover(self, event):
-        if self.drag_from or (bucket := self._near_bucket(event.x, event.y)) is None:
+        if self.drag_from or not self.plot_bounds or not self.visible_times:
             self._clear_hover()
             return
-        if bucket == self.hover_bucket:
+        left, top, right, bottom = self.plot_bounds
+        bucket = self._near_bucket(event.x, event.y)
+        if bucket is None and not (left <= event.x <= right and top <= event.y <= bottom):
+            self._clear_hover()
+            return
+        timestamp = self._timestamp_at_x(event.x) if bucket is None else bucket
+        key = ("gap", int(timestamp) // 60) if bucket is None else bucket
+        if key == self.hover_bucket:
             return
         self._clear_hover()
-        self.hover_bucket = bucket
+        self.hover_bucket = key
         canvas, px = self.canvas, self.px
         pad = px(10)
         width = min(px(310), canvas.winfo_width() - pad * 4)
         compact = canvas.winfo_height() < px(300)
-        x = self._x(bucket)
-        _, top, _, bottom = self.plot_bounds
+        x = event.x if bucket is None else self._x(bucket)
         canvas.create_line(x, top, x, bottom, fill="#8B9CB4", dash=(3, 4), tags=("hover",))
-        rows = [(_beijing_time(bucket).strftime("%m-%d %H:%M · 北京时间"), TEXT, self.heading_font, "hover-time")]
+        rows = [(_beijing_time(timestamp).strftime("%m-%d %H:%M · 北京时间"), TEXT, self.heading_font, "hover-time")]
         active = self._active_tiers()
-        for tier in active:
+        if bucket is None:
+            rows.append((NO_RECORD, MUTED, self.axis_font, "hover-gap"))
+        for tier in active if bucket is not None else ():
             style = SERIES[tier]
             point = self.series_data[tier].get(bucket)
             if not point:
-                rows.append((f"{style['label']}  ·  这段时间暂无记录", MUTED, self.axis_font, f"hover-tier-{tier}"))
+                rows.append((f"{style['label']}  ·  {NO_RECORD}", MUTED, self.axis_font, f"hover-tier-{tier}"))
                 continue
             _, price, row = point
             status = f" · {PENDING_LABEL}" if _pending(point) else ""
@@ -884,7 +986,7 @@ class TrendView(ttk.Frame):
             return
         start, end = self.visible_range
         scale = (end - start) / (right - left)
-        moment = start + (event.x - left) * scale
+        moment = self._timestamp_at_x(event.x)
         begin = bisect_left(self.visible_times, moment - radius * scale)
         stop = bisect_right(self.visible_times, moment + radius * scale)
         nearby = []
@@ -892,6 +994,8 @@ class TrendView(ttk.Frame):
             for tier in self._active_tiers():
                 point = self.series_data[tier].get(bucket)
                 if point and point[2].get("url"):
+                    if _in_gap(self.series_gaps.get(tier, ()), moment) and not self._hits_sample_x(event.x, bucket):
+                        continue
                     distance = hypot(event.x - self._x(bucket), event.y - self._y(point[1]))
                     if distance <= radius:
                         nearby.append((distance, bucket, tier, point))

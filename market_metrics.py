@@ -183,6 +183,8 @@ def _invalidate(db, key, detail):
 def _record_available(db, row, total, revision, timestamp, expiry, preferences, email_enabled):
     key = row["key"]
     price = format(total, ".2f")
+    inventory_offer_id = row.get("inventory_offer_id")
+    price_offer_id = row.get("id")
     previous = db.execute("SELECT in_stock,price FROM market_alert_state WHERE product_key=?", (key,)).fetchone()
     db.execute("""INSERT INTO market_alert_state VALUES(?,1,?)
         ON CONFLICT(product_key) DO UPDATE SET in_stock=1,price=excluded.price""", (key, price))
@@ -197,9 +199,9 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences, 
     db.execute("""UPDATE market_alerts AS a SET confirmed_round=?,expires_at=MIN(expires_at,?),
         title=?,shop=?,source=?,url=?
         WHERE product_key=? AND price=? AND (state IN ('pending','submitting') OR EXISTS(
-            SELECT 1 FROM email_delivery e WHERE e.alert_id=a.id AND e.state IN ('pending','sending')))""",
+            SELECT 1 FROM email_delivery e WHERE e.alert_id=a.id AND e.state IN ('pending','claimed','sending')))""",
         (revision, expiry, *_metadata(row), key, price))
-    mail_delivery.reconfirm(db, key, price, revision)
+    mail_delivery.reconfirm(db, key, price, revision, inventory_offer_id, price_offer_id)
 
     threshold = preferences["threshold"].rstrip("0").rstrip(".")
     if previous is None:
@@ -221,7 +223,7 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences, 
         (key, row["tier"], price, *_metadata(row), reason or "邮件启用后首次核实", timestamp, expiry, revision,
          "pending" if reason else "closed", "待提交" if reason else "仅邮件"))
     if email_enabled:
-        mail_delivery.queue_alert(db, event.lastrowid, revision, key)
+        mail_delivery.queue_alert(db, event.lastrowid, revision, key, inventory_offer_id, price_offer_id)
 
 
 def _minimum_bucket(db, timestamp):

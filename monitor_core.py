@@ -619,6 +619,7 @@ class Monitor:
                                         ("到期待核，无法计算剩余小时" if status else "没有明确可用时长")))
             decisions[effective["id"]] = (total_ok, hourly_ok, total_reason, hourly_reason)
             yield dict(effective, key=json.dumps(key, ensure_ascii=False), stock=direct["stock"],
+                       inventory_offer_id=direct["id"],
                        eligible=total_ok and not status, total_eligible=total_ok, qualifier=status if total_ok else "",
                        total_price=total, hourly_price=hourly, deadline=deadline)
 

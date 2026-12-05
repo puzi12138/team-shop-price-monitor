@@ -122,7 +122,7 @@ class EmailSettingsDialog(tk.Toplevel):
         header = ttk.Frame(content)
         header.pack(fill="x", pady=(0, px(12)))
         ttk.Label(header, text="到价邮件", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, text="已启用的类别达到各自目标价并确认有货后，发送包含报价和链接的邮件。",
+        ttk.Label(header, text="每轮刷新有新到价提醒时，四类商品合发一封邮件，列出价格、店铺和链接。",
                   style="Muted.TLabel", wraplength=wrap, justify="left").pack(anchor="w", pady=(px(3), 0))
 
         border = ttk.Frame(content, style="CardBorder.TFrame", padding=1)

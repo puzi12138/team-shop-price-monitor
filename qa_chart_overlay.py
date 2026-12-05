@@ -105,7 +105,7 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertIn("17:46", self.view.summary[3][1].get())
         self.assertIn("17:46", self.view.summary[1][1].get())
 
-    def test_five_minute_series_keeps_legacy_spacing_and_breaks_at_missing_samples(self):
+    def test_five_minute_series_keeps_legacy_spacing_and_marks_missing_samples(self):
         first = dict(quote(2, 8, 12), bucket=BASE + 8 * 60 + 1, cadence_seconds=REFRESH_SECONDS)
         points = [quote(2, minute, 14) for minute in (0, 2, 6, 8)]
         points.extend([first, *(dict(quote(2, minute, 14), cadence_seconds=REFRESH_SECONDS)
@@ -115,16 +115,78 @@ class TrendDashboardTests(unittest.TestCase):
                                    for minute in (10, 20, 25)]
         self.view.reload()
 
-        def line_x(tier):
-            return [self.canvas.coords(line)[::2] for line in self.canvas.find_withtag(f"series-{tier}")]
+        def line_x(tag):
+            return [self.canvas.coords(line)[::2] for line in self.canvas.find_withtag(tag)]
 
-        self.assertEqual(line_x(2), [
+        self.assertEqual(line_x("series-2"), [
             [self.view._x(BASE + offset) for offset in offsets]
-            for offsets in ((0, 120), (360, 480), (481, 600, 900), (1500, 1800))
+            for offsets in ((0, 120), (360, 480, 481, 600, 900), (1500, 1800))
         ])
-        self.assertEqual(line_x(3), [[self.view._x(BASE + offset) for offset in (1200, 1500)]])
+        self.assertEqual(line_x("series-gap-2"), [
+            [self.view._x(BASE + offset) for offset in offsets]
+            for offsets in ((120, 360), (900, 1500))
+        ])
+        self.assertEqual(line_x("series-3"), [[self.view._x(BASE + offset) for offset in (1200, 1500)]])
+        self.assertEqual(line_x("series-gap-3"), [[self.view._x(BASE + offset) for offset in (600, 1200)]])
 
-    def test_hover_shows_both_and_marks_missing_record(self):
+    def test_four_curves_join_real_endpoints_and_leave_gap_without_quotes(self):
+        minutes = (-45, -43, 15, 17)
+        for tier in chart.SERIES:
+            self.rows[(tier, "total")] = [quote(tier, minute, 10 * tier + i)
+                                          for i, minute in enumerate(minutes)]
+        self.view.range_buttons["近 3 小时"].invoke()
+        self.assertEqual(self.view.visible_times, [BASE + minute * 60 for minute in minutes])
+        label, = self.canvas.find_withtag("gap-label")
+        self.assertEqual(self.canvas.itemcget(label, "text"), "暂无记录")
+        self.assertLess(self.view._x(BASE - 43 * 60), self.canvas.coords(label)[0])
+        self.assertLess(self.canvas.coords(label)[0], self.view._x(BASE + 15 * 60))
+        gap_midpoint = -14
+        for tier in chart.SERIES:
+            with self.subTest(tier=tier):
+                first, last = self.canvas.find_withtag(f"series-{tier}")
+                gap, = self.canvas.find_withtag(f"series-gap-{tier}")
+                self.assertEqual(self.canvas.coords(gap),
+                                 self.canvas.coords(first)[-2:] + self.canvas.coords(last)[:2])
+                self.assertFalse(self.canvas.itemcget(first, "dash"))
+                self.assertTrue(self.canvas.itemcget(gap, "dash"))
+                self.assertNotEqual(self.canvas.itemcget(first, "fill"), self.canvas.itemcget(gap, "fill"))
+                self.assertEqual(len(self.canvas.find_withtag(f"point-{tier}")), len(minutes))
+                self.view._open_point(self.event(gap_midpoint, 10 * tier + 1.5))
+        self.assertEqual(self.launch, [])
+        self.assertIsNone(self.view.point_menu)
+
+        self.view._hover(self.event(gap_midpoint, 21.5))
+        item, = self.canvas.find_withtag("hover-gap")
+        value = self.canvas.itemcget(item, "text")
+        self.assertIn("暂无记录", value)
+        self.assertNotIn("¥", value)
+        self.assertFalse(self.canvas.find_withtag("hover-offer"))
+        self.view._open_point(self.event(15, 42))
+        self.assertEqual(self.launch, ["https://shop.example/4/15"])
+
+    def test_missing_five_minute_slot_does_not_snap_to_nearby_record(self):
+        self.rows[(4, "total")] = [dict(quote(4, minute, 95), cadence_seconds=REFRESH_SECONDS)
+                                    for minute in (-10, -5, 5, 10)]
+        self.view.reload(reset=True)
+        self.view.readouts[4].selector.invoke()
+        self.assertTrue(self.canvas.find_withtag("series-gap-4"))
+        missing, observed = self.event(0, 95), self.event(5, 95)
+        self.assertLess(abs(missing.x - observed.x), 14)
+
+        self.view._hover(missing)
+        item, = self.canvas.find_withtag("hover-gap")
+        self.assertIn("暂无记录", self.canvas.itemcget(item, "text"))
+        self.view._open_point(missing)
+        self.assertEqual(self.launch, [])
+        self.assertIsNone(self.view.point_menu)
+
+        self.view._hover(observed)
+        item, = self.canvas.find_withtag("hover-tier-4")
+        self.assertIn("¥95.00", self.canvas.itemcget(item, "text"))
+        self.view._open_point(observed)
+        self.assertEqual(self.launch, ["https://shop.example/4/5"])
+
+    def test_hover_shows_observed_tiers_and_marks_missing_tiers(self):
         self.view._hover(self.event(2, 15))
         for tier, name in ((2, "二车"), (3, "三车")):
             line = self.canvas.find_withtag(f"hover-tier-{tier}")[0]
@@ -133,6 +195,9 @@ class TrendDashboardTests(unittest.TestCase):
                       self.canvas.itemcget(self.canvas.find_withtag("hover-tier-2")[0], "text"))
         self.view._hover(self.event(4, 16))
         self.assertIn("暂无记录", self.canvas.itemcget(self.canvas.find_withtag("hover-tier-2")[0], "text"))
+        self.assertIn("暂无记录", self.canvas.itemcget(self.canvas.find_withtag("hover-tier-4")[0], "text"))
+        self.assertIn("¥16.00", self.canvas.itemcget(self.canvas.find_withtag("hover-tier-3")[0], "text"))
+        self.assertFalse(self.canvas.find_withtag("hover-gap"))
 
     def test_open_product_choices_and_quote_filter(self):
         menu = MenuStub()
@@ -154,7 +219,7 @@ class TrendDashboardTests(unittest.TestCase):
         self.view.reload(reset=True)
         self.assertEqual(self.view.summary[2][0].get(), "¥3.50/小时")
         self.assertEqual(self.view.summary[1][0].get(), "¥3.20/小时")
-        self.assertIn("暂无采样", self.view.summary[3][1].get())
+        self.assertEqual(self.view.summary[3][0].get(), "暂无记录")
         self.assertTrue(self.canvas.find_withtag("point-2"))
         self.assertFalse(self.canvas.find_withtag("point-3"))
         self.view._zoom(.5)
@@ -170,6 +235,43 @@ class TrendDashboardTests(unittest.TestCase):
         self.view.reload()
         self.assertEqual(self.view.summary[3][1].get(), "趋势记录读取失败")
         self.assertTrue(self.canvas.find_withtag("point-2"))
+
+    def test_period_and_metric_preserve_independent_empty_and_single_point_states(self):
+        self.rows[(4, "total")] = [quote(4, minute, 101) for minute in (-90, -30)]
+        self.rows[(4, "hourly")] = [quote(4, 4, 1.50)]
+        self.rows[(3, "hourly")] = [quote(3, minute, 1.80) for minute in (-6, 18)]
+        self.view.reload(reset=True)
+        self.assertTrue(self.canvas.find_withtag("series-gap-4"))
+        self.view.range_buttons["近 1 小时"].invoke()
+        self.assertEqual(self.view.summary[4][0].get(), "暂无记录")
+        self.assertFalse(self.canvas.find_withtag("series-gap-4"))
+        self.assertFalse(self.canvas.find_withtag("point-4"))
+        self.assertTrue(self.canvas.find_withtag("point-1"))
+
+        self.view.readouts[4].selector.invoke()
+        item, = self.canvas.find_withtag("chart-empty")
+        self.assertIn("暂无记录", self.canvas.itemcget(item, "text"))
+        self.assertFalse(self.canvas.find_withtag("point"))
+        self.view.range_buttons["近 3 小时"].invoke()
+        self.assertTrue(self.canvas.find_withtag("series-gap-4"))
+        self.view.metric_buttons[chart.HOURLY_LABEL].invoke()
+        self.assertEqual(self.view.summary[4][0].get(), "¥1.50/小时")
+        self.assertEqual(len(self.canvas.find_withtag("point-4")), 1)
+        self.assertFalse(self.canvas.find_withtag("series-4"))
+        self.assertFalse(self.canvas.find_withtag("series-gap-4"))
+        self.view._open_point(self.event(4, 1.50))
+        self.assertEqual(self.launch, ["https://shop.example/4/4"])
+        self.view.readouts[4].selector.invoke()
+        self.assertTrue(self.canvas.find_withtag("series-gap-3"))
+
+        for tier in chart.SERIES:
+            self.rows[(tier, "hourly")] = []
+        self.view.reload()
+        item, = self.canvas.find_withtag("chart-empty")
+        self.assertIn("暂无记录", self.canvas.itemcget(item, "text"))
+        self.assertFalse(self.canvas.find_withtag("point"))
+        self.assertFalse(self.canvas.find_withtag("series-gap"))
+        self.assertFalse(self.view.visible_times)
 
     def test_saved_target_guides_group_equal_values_and_keep_total_price_scale(self):
         limits = self.view.price_range

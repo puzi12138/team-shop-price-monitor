@@ -4,19 +4,21 @@ from contextlib import contextmanager, suppress
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from email.headerregistry import Address
 from email.errors import HeaderParseError
 from email.message import EmailMessage
 import ipaddress
+from itertools import groupby
 import re
 import smtplib
 import sqlite3
 import ssl
 import sys
 import time
+import unicodedata
 
-from catalog_rules import TIER_LABELS
+from catalog_rules import TIER_LABELS, pricing_window
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -106,11 +108,17 @@ def init_tables(db):
     db.execute("""CREATE TABLE IF NOT EXISTS email_delivery(
         alert_id INTEGER PRIMARY KEY, confirmed_round INTEGER NOT NULL, attempted_round INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending',
-        last_attempt REAL, sent_at REAL, error TEXT NOT NULL DEFAULT '')""")
+        last_attempt REAL, sent_at REAL, error TEXT NOT NULL DEFAULT '',
+        inventory_offer_id INTEGER, price_offer_id INTEGER)""")
+    columns = {column[1] for column in db.execute("PRAGMA table_info(email_delivery)")}
+    for name in ("inventory_offer_id", "price_offer_id"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE email_delivery ADD COLUMN {name} INTEGER")
     db.execute("CREATE TABLE IF NOT EXISTS email_alerted(product_key TEXT PRIMARY KEY)")
     db.execute("INSERT OR IGNORE INTO email_preferences(id,host,port,security,enabled) VALUES(1,?,?,?,0)",
                (DEFAULT_HOST, DEFAULT_PORT, DEFAULT_SECURITY))
     db.execute("CREATE INDEX IF NOT EXISTS email_delivery_ready ON email_delivery(state,confirmed_round,attempted_round)")
+    db.execute("CREATE INDEX IF NOT EXISTS email_delivery_attempted_round ON email_delivery(attempted_round)")
 
 
 def preferences(db):
@@ -170,13 +178,14 @@ def needs_initial_alert(db, key):
     return db.execute("SELECT 1 FROM email_alerted WHERE product_key=?", (key,)).fetchone() is None
 
 
-def queue_alert(db, alert_id, revision, key):
-    db.execute("INSERT INTO email_delivery(alert_id,confirmed_round) VALUES(?,?)", (alert_id, revision))
+def queue_alert(db, alert_id, revision, key, inventory_offer_id, price_offer_id):
+    db.execute("""INSERT INTO email_delivery(alert_id,confirmed_round,inventory_offer_id,price_offer_id)
+        VALUES(?,?,?,?)""", (alert_id, revision, inventory_offer_id, price_offer_id))
     db.execute("INSERT OR IGNORE INTO email_alerted(product_key) VALUES(?)", (key,))
 
 
 def cancel_pending(db, reason, product_key=None, *, other_price=None, tier=None):
-    clauses = ["state='pending'"]
+    clauses = ["state IN ('pending','claimed')"]
     values = [reason]
     if product_key is not None:
         price_clause = " AND price<>?" if other_price is not None else ""
@@ -193,19 +202,24 @@ def cancel_pending(db, reason, product_key=None, *, other_price=None, tier=None)
 
 def filter_pending(db, tier, qualifies):
     pending = db.execute("""SELECT e.alert_id,a.price FROM email_delivery e
-        JOIN market_alerts a ON a.id=e.alert_id WHERE e.state='pending' AND a.tier=?""", (tier,)).fetchall()
+        JOIN market_alerts a ON a.id=e.alert_id WHERE e.state IN ('pending','claimed') AND a.tier=?""",
+        (tier,)).fetchall()
     db.executemany("UPDATE email_delivery SET state='closed',error='现价未满足提醒规则' WHERE alert_id=?",
                    ((record["alert_id"],) for record in pending if not qualifies(record["price"])))
 
 
-def reconfirm(db, product_key, price, revision):
-    db.execute("""UPDATE email_delivery SET confirmed_round=? WHERE state IN ('pending','sending')
+def reconfirm(db, product_key, price, revision, inventory_offer_id, price_offer_id):
+    db.execute("""UPDATE email_delivery SET confirmed_round=?,inventory_offer_id=?,price_offer_id=?
+        WHERE state IN ('pending','claimed','sending')
         AND alert_id IN (SELECT id FROM market_alerts WHERE product_key=? AND price=?)""",
-        (revision, product_key, price))
+        (revision, inventory_offer_id, price_offer_id, product_key, price))
 
 
 def maintain_outbox(db, timestamp):
     db.execute("DELETE FROM email_delivery WHERE alert_id NOT IN (SELECT id FROM market_alerts)")
+    # A newer completed round can use a claimed item that never reached SMTP DATA.
+    db.execute("""UPDATE email_delivery SET state='pending',error='等待新一轮核实报价'
+        WHERE state='claimed' AND attempted_round<(SELECT revision FROM market_round WHERE id=1)""")
     db.execute("""UPDATE email_delivery SET state='closed',error='报价已过期'
         WHERE state='pending' AND alert_id IN (SELECT id FROM market_alerts WHERE expires_at<=?)""", (timestamp,))
     # Retrying an interrupted DATA submission could duplicate a delivered email.
@@ -213,51 +227,116 @@ def maintain_outbox(db, timestamp):
         WHERE state='sending' AND last_attempt<=?""", (timestamp - ABANDONED_AFTER,))
 
 
-def has_pending(db):
-    return db.execute("""SELECT 1 FROM email_delivery e
+def _pending_round(db):
+    # A recorded attempt reserves the whole round, including attempts made by
+    # older builds that sent each product individually.
+    return db.execute("""SELECT r.revision FROM email_delivery e
         JOIN market_round r ON r.id=1 AND r.revision=e.confirmed_round
-        WHERE e.state='pending' AND e.attempted_round<e.confirmed_round LIMIT 1""").fetchone() is not None
+        WHERE e.state='pending' AND e.attempted_round<e.confirmed_round AND e.attempts<?
+        AND NOT EXISTS(SELECT 1 FROM email_delivery old WHERE old.attempted_round=r.revision) LIMIT 1""",
+        (MAX_ATTEMPTS,)).fetchone()
+
+
+def has_pending(db):
+    return _pending_round(db) is not None
 
 
 def _claim(connect, now_fn):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        now = now_fn().timestamp()
+        timestamp = now_fn().timestamp()
         config = _config(db)
         if not config["enabled"] or not config["secret"]:
             return None
-        row = db.execute("""SELECT a.id,a.tier,a.price,a.title,a.shop,a.source,a.url,a.reason,
-            e.confirmed_round,e.attempts FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id
-            JOIN market_round r ON r.id=1 AND r.revision=e.confirmed_round
-            WHERE e.state='pending' AND a.expires_at>? AND e.attempted_round<e.confirmed_round AND e.attempts<?
-            ORDER BY a.event_at,a.id LIMIT 1""", (now, MAX_ATTEMPTS)).fetchone()
+        row = _pending_round(db)
         if row is None:
             return None
-        db.execute("""UPDATE email_delivery SET state='sending',attempted_round=?,attempts=attempts+1,last_attempt=?,
-            error='' WHERE alert_id=?""", (row["confirmed_round"], now, row["id"]))
-        return dict(row), dict(config)
+        revision = row["revision"]
+        claimed = db.execute("""UPDATE email_delivery SET state='claimed',attempted_round=?,last_attempt=?,error=''
+            WHERE state='pending' AND confirmed_round=? AND attempted_round<confirmed_round AND attempts<?
+            AND alert_id IN (SELECT id FROM market_alerts WHERE expires_at>?)""",
+            (revision, timestamp, revision, MAX_ATTEMPTS, timestamp)).rowcount
+        return (revision, dict(config)) if claimed else None
 
 
-def _can_send(connect, claim, config, now_fn):
-    with connect() as db:
-        current = db.execute("""SELECT a.price,e.confirmed_round,r.revision,a.expires_at,p.enabled,p.updated_at,
-            rules.threshold,rules.inclusive,rules.enabled AS rule_enabled
-            FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id
-            JOIN market_round r ON r.id=1 JOIN email_preferences p ON p.id=1
-            JOIN market_alert_rules rules ON rules.tier=a.tier
-            WHERE e.alert_id=? AND e.state='sending' AND e.attempted_round=?""",
-            (claim["id"], claim["confirmed_round"])).fetchone()
-    if current is None:
-        return "closed", "邮件已取消"
-    if not current["enabled"] or current["updated_at"] != config["updated_at"]:
-        return "closed", "邮件设置已变更"
-    if not current["rule_enabled"] or not _qualifies(current["price"], current["threshold"], current["inclusive"]):
-        return "closed", "现价未满足提醒规则"
-    if current["expires_at"] <= now_fn().timestamp():
+def _matching_title(left, right):
+    def normalized(title):
+        return "".join(unicodedata.normalize("NFKC", title).split()).casefold()
+
+    return bool(left and right) and normalized(left) == normalized(right)
+
+
+def _current_total(row):
+    price, currency = row["inventory_price"], row["inventory_currency"]
+    if not price:
+        if (row["quoted_stock"] != 1 or not row["quoted_seen"] or row["quoted_stale"]
+                or not _matching_title(row["inventory_title"], row["quoted_title"])):
+            return ""
+        price, currency = row["quoted_price"], row["quoted_currency"]
+    if not price or (currency or "").upper() not in ("CNY", "RMB"):
+        return ""
+    try:
+        return format(Decimal(price) * Decimal(str(row["min_qty"] or 1)), ".2f")
+    except InvalidOperation:
+        return ""
+
+
+def _invalid_quote(row, now):
+    if row["expires_at"] <= now.timestamp():
         return "closed", "报价已过期"
-    if current["confirmed_round"] != current["revision"]:
-        return "pending", "等待新一轮核实报价"
+    if not row["in_stock"] or row["current_price"] != row["price"]:
+        return "closed", "报价或库存已变动"
+    if not row["enabled"] or not _qualifies(row["price"], row["threshold"], row["inclusive"]):
+        return "closed", "现价未满足提醒规则"
+    if row["inventory_offer_id"] is not None:
+        if row["current_stock"] != 1 or not row["seen"]:
+            return "pending", "未能核实当前库存"
+        if _current_total(row) != row["price"]:
+            return "pending", "最新起购总价已变化，等待重新核实"
+        status, _, _ = pricing_window(row["inventory_title"], row["listed_at"] or None, now)
+        if status:
+            return "pending", status
     return None
+
+
+def _prepare_batch(connect, revision, config, now_fn, stopped):
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT revision,observed_at FROM market_round WHERE id=1").fetchone()
+        if stopped() or current["revision"] != revision:
+            _finish_batch(db, revision, "pending", "等待新一轮核实报价", now_fn().timestamp())
+            return None
+        latest_config = _config(db)
+        if not latest_config["enabled"] or latest_config["updated_at"] != config["updated_at"]:
+            _finish_batch(db, revision, "closed", "邮件设置已变更", now_fn().timestamp())
+            return None
+        now = now_fn()
+        rows = db.execute("""SELECT a.id,a.tier,a.price,a.title,a.shop,a.source,a.url,a.reason,a.expires_at,
+            rules.threshold,rules.inclusive,rules.enabled,s.in_stock,s.price AS current_price,
+            e.inventory_offer_id,o.stock AS current_stock,o.seen,o.price AS inventory_price,o.min_qty,
+            o.title AS inventory_title,o.listed_at,o.currency AS inventory_currency,
+            q.price AS quoted_price,q.currency AS quoted_currency,q.stock AS quoted_stock,
+            q.seen AS quoted_seen,q.source_stale AS quoted_stale,q.title AS quoted_title
+            FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id
+            JOIN market_alert_rules rules ON rules.tier=a.tier
+            LEFT JOIN market_alert_state s ON s.product_key=a.product_key
+            LEFT JOIN offers o ON o.id=e.inventory_offer_id
+            LEFT JOIN offers q ON q.id=e.price_offer_id
+            WHERE e.state='claimed' AND e.attempted_round=? AND e.confirmed_round=?
+            ORDER BY a.tier,CAST(a.price AS REAL),a.id""", (revision, revision)).fetchall()
+        selected, excluded = [], []
+        for row in rows:
+            result = _invalid_quote(row, now)
+            if result is not None:
+                excluded.append((*result, row["id"]))
+            else:
+                selected.append(row)
+        db.executemany("UPDATE email_delivery SET state=?,error=? WHERE alert_id=?", excluded)
+        if not selected:
+            return None
+        db.executemany("UPDATE email_delivery SET state='sending' WHERE alert_id=?",
+                       ((row["id"],) for row in selected))
+        return current["observed_at"], selected
 
 
 def _qualifies(price, threshold, inclusive):
@@ -266,13 +345,13 @@ def _qualifies(price, threshold, inclusive):
     return price <= threshold if inclusive else price < threshold
 
 
-def _finish(connect, claim, outcome, detail, now_fn):
-    with connect() as db:
-        state = "failed" if outcome == "pending" and claim["attempts"] + 1 >= MAX_ATTEMPTS else outcome
-        db.execute("""UPDATE email_delivery SET state=?,sent_at=?,error=?
-            WHERE alert_id=? AND state='sending' AND attempted_round=?""",
-            (state, now_fn().timestamp() if state == "sent" else None, detail,
-             claim["id"], claim["confirmed_round"]))
+def _finish_batch(db, revision, outcome, detail, timestamp, *, count_attempt=False):
+    db.execute("""UPDATE email_delivery SET
+        state=CASE WHEN :state='pending' AND attempts+:count_attempt>=:max_attempts THEN 'failed' ELSE :state END,
+        attempts=attempts+:count_attempt,sent_at=:sent_at,error=:detail
+        WHERE state IN ('claimed','sending') AND attempted_round=:revision""",
+        dict(state=outcome, count_attempt=int(count_attempt), max_attempts=MAX_ATTEMPTS,
+             sent_at=timestamp if outcome == "sent" else None, detail=detail, revision=revision))
 
 
 @contextmanager
@@ -324,7 +403,7 @@ def _smtp_failure(error, *, sending):
     return ("unknown", "邮件提交结果不明") if sending else ("failed", "无法连接或登录 SMTP 服务器")
 
 
-def _submit(config, subject, body, before_send=lambda: None):
+def _submit(config, compose):
     if not config["recipient"] or not config["sender"] or not config["secret"]:
         return "failed", "请先保存收件、发件邮箱和 SMTP 授权码"
     try:
@@ -333,11 +412,10 @@ def _submit(config, subject, body, before_send=lambda: None):
         return "failed", "Windows 无法读取授权码，请在当前账号下重新填写"
     sending = False
     try:
-        message = _message(config, subject, body)
         with _open_server(config, password) as server:
-            cancelled = before_send()
-            if cancelled is not None:
-                return cancelled
+            message = compose()
+            if message is None:
+                return None, ""
             sending = True
             if server.send_message(message):
                 return "failed", "SMTP 拒绝了收件地址"
@@ -349,41 +427,59 @@ def _submit(config, subject, body, before_send=lambda: None):
 def test(connect):
     with connect() as db:
         config = dict(_config(db))
-    outcome, detail = _submit(config, "价格监控测试邮件", "这是一封价格监控测试邮件。")
+    outcome, detail = _submit(config, lambda: _message(config, "价格监控测试邮件", "这是一封价格监控测试邮件。"))
     return outcome == "sent", detail or "SMTP 服务器已接收测试邮件"
 
 
+def _summary_message(config, observed_at, alerts):
+    subject = f"价格监控到价提醒 · {len(alerts)} 条"
+    completion_time = datetime.fromtimestamp(observed_at, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+    lines = [f"采样完成时间（北京时间） {completion_time}", f"本轮共有 {len(alerts)} 条报价达到提醒条件。"]
+    for tier, entries in groupby(alerts, key=lambda row: row["tier"]):
+        lines.extend(("", f"【{TIER_LABELS[tier]}】"))
+        for index, item in enumerate(entries, 1):
+            lines.extend((f"{index}. {item['title']}", f"   起购总价 ¥{item['price']} · {item['shop']} · {item['source']}",
+                          f"   {item['reason']}", f"   {item['url']}"))
+    return _message(config, subject, "\n".join(lines))
+
+
 def deliver_pending(connect, now_fn, stopped=lambda: False):
-    """Drain confirmed alerts without holding a database lock during SMTP."""
+    """Submit at most one summary for each completed round."""
     while not stopped() and (item := _claim(connect, now_fn)) is not None:
-        alert, config = item
-        tier = TIER_LABELS[alert["tier"]]
-        subject = f"{tier}到价提醒 · ¥{alert['price']}"
-        body = "\n".join((f"{tier} · {alert['title']}", f"起购总价 ¥{alert['price']}",
-                          f"{alert['shop']} · {alert['source']}", alert["reason"], alert["url"]))
+        revision, config = item
 
-        def check():
-            if stopped():
-                return "pending", "监控已关闭，等待重新核实报价"
+        def compose():
             try:
-                return _can_send(connect, alert, config, now_fn)
+                prepared = _prepare_batch(connect, revision, config, now_fn, stopped)
             except sqlite3.Error:
-                return "pending", "无法核对报价，等待重新采样"
+                return None
+            if prepared is None:
+                return None
+            observed_at, alerts = prepared
+            return _summary_message(config, observed_at, alerts)
 
-        outcome, detail = _submit(config, subject, body, check)
-        _finish(connect, alert, outcome, detail, now_fn)
+        outcome, detail = _submit(config, compose)
+        with connect() as db:
+            if outcome is None:
+                # If the recheck could not run, defer the claimed rows until the
+                # next confirmation. Explicit exclusions have already been closed.
+                _finish_batch(db, revision, "pending", "等待新一轮核实报价", now_fn().timestamp())
+            else:
+                _finish_batch(db, revision, outcome, detail, now_fn().timestamp(), count_attempt=True)
 
 
 def delivery_label(state, *, expiry=None, now=None):
-    if state == "pending" and now is not None and expiry is not None and expiry <= now:
+    if state in ("pending", "claimed") and now is not None and expiry is not None and expiry <= now:
         return "邮件已失效"
-    return {"sent": "SMTP 已接收", "sending": "邮件提交中", "pending": "邮件待核实",
+    return {"sent": "SMTP 已接收", "claimed": "邮件准备中", "sending": "邮件提交中", "pending": "邮件待核实",
             "failed": "邮件发送失败", "closed": "邮件已取消", "unknown": "邮件结果不明"}.get(state, "")
 
 
 def status(db):
     latest = db.execute("""SELECT state,last_attempt,error FROM email_delivery
-        WHERE last_attempt IS NOT NULL ORDER BY last_attempt DESC,alert_id DESC LIMIT 1""").fetchone()
+        WHERE last_attempt IS NOT NULL
+        ORDER BY last_attempt DESC,state='sent' DESC,state IN ('sending','failed','unknown') DESC,
+                 state='closed',attempts DESC,alert_id DESC LIMIT 1""").fetchone()
     last_sent = db.execute("SELECT MAX(sent_at) FROM email_delivery").fetchone()[0]
 
     def stamp(value):
