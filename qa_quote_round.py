@@ -111,6 +111,42 @@ class QuoteRoundTests(unittest.TestCase):
         self.assertEqual(page_urls, [latest["url"], second["url"], head["url"]])
         self.assertEqual(resumed.saved_history(before=before, limit=1), [])
 
+    def test_upgrade_hides_misclassified_plus_without_reusing_its_history(self):
+        revision = self.monitor._begin_quote_round()
+        ancillary = offer("G4100", title="ChatGPT Plus 试用 接码服务 1 次")
+        category_only = offer("G4200", title="笔记本套餐 会员成品号", context="chatgpt-plus")
+        team = offer("G4300")
+        # Emulate quotes saved before the auxiliary-service exclusions.
+        with patch("monitor_core.tier_for", side_effect=[4, 4, 2]):
+            self.monitor._record(FIRST, "A", [ancillary, category_only, team], [], quote_revision=revision)
+        self.finish(revision)
+        with self.monitor.connect() as db:
+            hidden_id = db.execute("SELECT id FROM offers WHERE url=?", (ancillary["url"],)).fetchone()[0]
+            before = [tuple(row) for row in db.execute("SELECT * FROM samples ORDER BY offer_id")]
+            db.execute("PRAGMA user_version=0")
+
+        resumed = self.new_monitor()
+        self.assertCountEqual([row["url"] for row in resumed.latest()], [category_only["url"], team["url"]])
+        self.assertCountEqual([row["url"] for row in resumed.latest_round()[1]], [category_only["url"], team["url"]])
+        self.assertCountEqual([row["url"] for row in resumed.saved_history()], [category_only["url"], team["url"]])
+        self.assertEqual([row["url"] for row in resumed.saved_history(tier=4)], [category_only["url"]])
+        with resumed.connect() as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM samples ORDER BY offer_id")], before)
+            self.assertEqual(tuple(db.execute("SELECT tier,seen FROM offers WHERE id=?", (hidden_id,)).fetchone()),
+                             (None, 0))
+
+        self.now += timedelta(minutes=5)
+        revision = resumed._begin_quote_round()
+        legitimate = offer("G4100", title="ChatGPT Plus 正价代充 30天", price=99)
+        resumed._record(FIRST, "A", [ancillary, legitimate], [], quote_revision=revision)
+        self.finish(revision)
+        with patch("monitor_core.is_non_plus_listing", side_effect=AssertionError("migration already applied")):
+            _, [listed] = self.new_monitor().latest_round()
+        self.assertEqual((listed["title"], listed["tier"]), (legitimate["title"], 4))
+        self.assertNotEqual(listed["id"], hidden_id)
+        self.assertEqual([sample["price"] for sample in resumed.history(listed)], ["99.00"])
+        self.assertEqual([sample["price"] for sample in resumed.history({"id": hidden_id})], ["12.00"])
+
     def test_duration_filter_uses_usable_time_only(self):
         revision = self.monitor._begin_quote_round()
         rows = [

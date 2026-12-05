@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from catalog_rules import expiry_status, pricing_window, tier_for
+from catalog_rules import expiry_status, is_non_plus_listing, pricing_window, tier_for
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -199,6 +199,40 @@ class PricingWindowTests(unittest.TestCase):
         ):
             with self.subTest(title=title, context=context):
                 self.assertEqual(tier_for(title, context), tier)
+
+    def test_plus_rejects_confirmed_misclassified_store_titles(self):
+        not_plus = (
+            "CDK 美+1codex 短效单次接马 自动化codex绑定 PLUS接马codex接马",
+            "CDK 美+1codex 10次接马 自动化codex绑定 PLUS接马codex接马",
+            "G（Plus特别优惠 首月 $10/月）仅Plus半价名额｜iCloud｜不是成品Plus｜不是代充",
+            "ChatGPT Plus 半价名额",
+            "plus账号专用长效换绑邮箱（不是成品Plus），针对账密2fa登录",
+            "【free老号】已接马+RT｜Codex/网页双用｜不降智可开plus",
+            "【有免费plus资格】顶级gm邮箱 codex free成品号",
+            "【源头供应】opean ai 2xTeam ，额度高于plus｜成品号已接马，可用codex",
+            "【官网正价直充】GO会员｜质保订阅30天｜支持未用卡密退款plus",
+            "Gr0k Plus 稳定特殊渠道月卡独享成品号",
+            "【质保一个月】GTP Plus网页镜像",
+            "GPT Plus / Pro 会员代充 银行卡正规直充",
+            "Codex Pro100 充值套餐【Pro5x】【质保订阅30天】【官方直充】Plus",
+        )
+        actual_plus = (
+            "UPI 手搓plus 带账密2FA 未接🐴 默认日抛",
+            "G!P!T-Plus独享成品号，支持登录网页，登录codex需接🐴",
+            "Plus 一个月成品号 iCloud邮箱 实付账单 送接验证码",
+            "GPT Plus 成品号（不是充值），质保25天不掉订阅",
+            "Plus月卡｜菲区官方半价 Plus 卡付自助充值卡密（仅限半价优惠账号）",
+            "open PLUS codex一个月半价plus资格专用｜OpenAI 半价充值开通 限优惠账号",
+        )
+        for title in not_plus:
+            with self.subTest(title=title):
+                self.assertTrue(is_non_plus_listing(title))
+                self.assertIsNone(tier_for(title))
+                self.assertIsNone(tier_for(title, "chatgpt-plus"))
+        for title in actual_plus:
+            with self.subTest(title=title):
+                self.assertFalse(is_non_plus_listing(title))
+                self.assertEqual(tier_for(title), 4)
 
 
 if __name__ == "__main__":

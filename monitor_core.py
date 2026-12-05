@@ -14,7 +14,7 @@ from math import ceil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from catalog_rules import pricing_window, tier_for
+from catalog_rules import PLUS_TIER, is_non_plus_listing, pricing_window, tier_for
 import market_metrics
 from portable_shops import PortableShops
 from price_source import fetch_priceai
@@ -162,6 +162,7 @@ class Monitor:
                     db.execute(f"ALTER TABLE samples ADD COLUMN {column} TEXT")
             if "observed_change_at" not in sample_columns:
                 self._recover_observed_changes(db)
+            self._uncategorize_legacy_plus(db)
             market_metrics.init_metrics(db)
             # An inherited live cooldown is evidence of a platform response
             # limit. Expired historical cooldowns do not slow a fresh install.
@@ -176,6 +177,17 @@ class Monitor:
                 db.execute("INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)",
                            (url, name, "内置店铺", json.dumps({"name": name, "url": url})))
         self._recover_quote_round()
+
+    @staticmethod
+    def _uncategorize_legacy_plus(db):
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        # These rows keep their original IDs and samples. A later, genuine Plus
+        # offer at the same URL and variant gets its own history.
+        rows = db.execute("SELECT id,title FROM offers WHERE tier=?", (PLUS_TIER,)).fetchall()
+        db.executemany("UPDATE offers SET tier=NULL,seen=0 WHERE id=?",
+                       ((row["id"],) for row in rows if is_non_plus_listing(row["title"])))
+        db.execute("PRAGMA user_version=1")
 
     @staticmethod
     def _recover_observed_changes(db):
@@ -910,6 +922,7 @@ class Monitor:
             rows = [dict(r) for r in db.execute("""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
                 c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
                 FROM offers o LEFT JOIN shops s ON o.scope=s.url LEFT JOIN last_comparison c ON c.offer_id=o.id
+                WHERE o.tier IS NOT NULL
                 ORDER BY o.seen DESC, o.checked_at DESC, o.tier, o.shop, o.title""")]
         return self._format_quotes(rows)
 
@@ -926,7 +939,7 @@ class Monitor:
                 c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
                 FROM quote_round_offers q JOIN offers o ON o.id=q.offer_id LEFT JOIN shops s ON o.scope=s.url
                 LEFT JOIN last_comparison c ON c.offer_id=o.id AND ?
-                WHERE o.seen=1 AND o.source_stale=0
+                WHERE o.tier IS NOT NULL AND o.seen=1 AND o.source_stale=0
                 ORDER BY o.checked_at DESC,o.tier,o.shop,o.title""", (not active,))]
         return dict(state), self._format_quotes(rows, table=True, active=active)
 
@@ -985,7 +998,7 @@ class Monitor:
         """Read a page of saved samples, including products absent from the current round."""
         now = self.clock().astimezone(BEIJING)
         cutoff = now - timedelta(hours=min(hours, market_metrics.HISTORY_SECONDS / 3600))
-        clauses = ["s.checked_at>=?"]
+        clauses = ["s.checked_at>=?", "o.tier IS NOT NULL"]
         parameters = [cutoff.strftime("%Y-%m-%d %H:%M:%S")]
         if before is not None:
             clauses.append("(s.checked_at,s.offer_id)<(?,?)")

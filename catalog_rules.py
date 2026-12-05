@@ -34,7 +34,14 @@ _PLUS = re.compile(rf"(?<![a-z0-9])(?:(?P<chatgpt>{_CHATGPT})[\s._:/-]*)?plus(?!
 _PLUS_CATEGORY = re.compile(
     rf"{_CHATGPT}[\s._:/-]*plus(?:\s*(?:会员|订阅|试用订阅|正价代充|代充|充值|成品号|账号|账户|月卡))?"
 )
-_TEAM_CONTEXT = re.compile(r"(?<![a-z0-9])(?:team|business|k12)(?![a-z])")
+_TEAM_CONTEXT = re.compile(
+    r"(?<![a-z0-9])(?:team|business|k12)(?![a-z])"
+    r"|(?<![\d.])\d+(?:\.\d+)?\s*(?:x|×|倍)\s*(?:team|business)(?![a-z])"
+)
+_OTHER_GPT_PLAN = re.compile(
+    r"(?<![a-z0-9])(?:pro(?![a-z])"
+    r"|go(?=\s*(?:会员|订阅|月卡|年卡|成品|代充|充值|直充|埃区|埃及|8\s*刀)))"
+)
 _PLUS_DELIVERY = re.compile(
     r"会员|订阅|成品|充值|代充|直充|卡充|代开|月卡|季卡|年卡|周卡|日卡|日抛|周抛|账密|卡密|开通|兑换码"
     r"|(?<![a-z0-9])cdk(?![a-z0-9])"
@@ -43,17 +50,30 @@ _PLUS_OFFER_SIGNAL = re.compile(
     r"成品号|手搓|首登|账密|日抛|周抛|菲区|菲律宾|巴西|接[码马🐴🐎]"
     r"|(?<![a-z0-9])(?:2fa|codex|pix|upi|gopay|ideal)(?![a-z0-9])"
 )
+_SMS = r"(?:接\s*[码马玛吗蚂🐴🐎]|验证码)"
+_SMS_SERVICE = re.compile(
+    rf"(?:单次|[\d一二两三四五六七八九十百]+次)\s*(?:手机)?{_SMS}"
+    rf"|(?:仅|只(?:卖|提供|含))\s*(?:手机)?{_SMS}"
+    rf"|{_SMS}\s*(?:服务|平台|接口|卡密|套餐|次数)"
+)
+_PLUS_ACCOUNT_OR_RECHARGE = re.compile(
+    r"成品|独享(?:账[号户]|号)|账密|账号.{0,12}密码|日抛|周抛|会员|订阅"
+    r"|正价代充|充值|直充|卡充|月卡|季卡|年卡"
+)
 _PLUS_UNRELATED = re.compile(
     r"剪映|京东|迅雷|百度网盘|夸克|优酷|芒果|爱奇艺|腾讯视频|饿了么|微软|索尼|酷狗|酷我|网易云|迪士尼"
-    r"|(?<![a-z0-9])(?:claude|gemini|capcut|grok|cursor|perplexity|telegram|netflix|midjourney|"
+    r"|(?<![a-z0-9])(?:claude|gemini|capcut|gr[o0]k|cursor|perplexity|telegram|netflix|midjourney|"
     r"spotify|youtube|discord|apple (?:tv|one)|canva|deepseek|disney|playstation|ps\s*plus|"
     r"microsoft|copilot|wps|iphone)(?![a-z0-9])"
 )
 _PLUS_NOT_DELIVERY = re.compile(
-    r"资格号|试用资格|半价资格|普号|白号|反代|无账密|中转|镜像站|补差价|仅供测试|请勿下单|教程"
-    r"|(?:不(?:含|带|送|包含|提供)|无|非)\s*(?:chatgpt\s*|gpt\s*)?plus(?![a-z0-9])"
-    r"|(?:半价|试用)\s*(?:优惠)?(?:链接|券|权限|资格)"
-    r"|(?<![a-z0-9])(?:free\s*号|api|sub2\s*/\s*cpa)(?![a-z0-9])"
+    r"资格号|试用资格|半价资格|普号|白号|反代|无账密|中转|(?:网页|官网|站点)镜像|镜像站"
+    r"|补差价|仅供测试|请勿下单|教程"
+    rf"|(?:并非|不是|不(?:含|带|送|包含|提供)|无|非)\s*(?:成品(?:账?号)?\s*)?"
+    rf"(?:{_CHATGPT}[\s._:/-]*)?plus(?![a-z0-9])"
+    r"|(?:半价|试用)\s*(?:优惠)?(?:名额|链接|券|权限)"
+    r"|(?<![a-z0-9])plus\s*(?:(?:半价|试用|免费|优惠)\s*)?(?:名额|资格(?!专用))(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:free\s*(?:[新老]号|成品(?:账?号)?|账号|号|会员)|api|sub2\s*/\s*cpa)(?![a-z0-9])"
 )
 _MULTIPLIER = re.compile(
     r"(?<![\d.])(?P<amount>\d+(?:\.\d+)?)\s*(?:倍(?:率|额度)?|×|x(?=$|[^a-z0-9]|team|business|gpt))"
@@ -128,8 +148,19 @@ def _normalized(value):
     return unicodedata.normalize("NFKC", str(value or "")).translate(_SIMPLIFIED).casefold()
 
 
+def _non_plus_product(text):
+    return bool(_PLUS_NOT_DELIVERY.search(text) or _PLUS_UNRELATED.search(text) or _OTHER_GPT_PLAN.search(text)
+                or (_SMS_SERVICE.search(text) and not _PLUS_ACCOUNT_OR_RECHARGE.search(text)))
+
+
+def is_non_plus_listing(title):
+    """Identify titles that explicitly describe a different product or service."""
+    text = _normalized(title)
+    return _non_plus_product(text) or _TEAM_CONTEXT.search(text) is not None
+
+
 def _plus_offer(text, category):
-    if _PLUS_NOT_DELIVERY.search(text) or _PLUS_UNRELATED.search(text):
+    if _non_plus_product(text):
         return False
     markers = list(_PLUS.finditer(text))
     explicit = any(match["chatgpt"] for match in markers)
