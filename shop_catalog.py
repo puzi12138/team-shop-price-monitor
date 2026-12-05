@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 
-from catalog_rules import tier_for
+from catalog_rules import PLUS_TIER, pricing_window, tier_for
 
 
 PLATFORM_16688 = {
@@ -55,6 +55,39 @@ def _listed_at(value):
     except (OSError, ValueError, OverflowError):
         return None
     return date.isoformat() if date.year >= 2000 else None
+
+
+def _product_updated_at(value):
+    """Normalize an explicit source product-update timestamp."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            try:
+                moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if moment.tzinfo is not None and moment.year >= 2000:
+                    return moment.astimezone(timezone.utc).isoformat()
+            except (ValueError, OverflowError):
+                return None
+            return None
+    return _listed_at(value)
+
+
+_PRODUCT_UPDATE_KEYS = (
+    "product_updated_at", "updated_at", "updatedAt", "update_time", "updateTime",
+    "modified_at", "modifiedAt", "modify_time", "modifyTime", "dateModified",
+    "last_updated_at", "lastUpdatedAt",
+)
+
+
+def _item_updated_at(item):
+    for key in _PRODUCT_UPDATE_KEYS:
+        if (stamp := _product_updated_at(item.get(key))) is not None:
+            return stamp
+    return None
 
 
 def _title(value):
@@ -163,6 +196,8 @@ def _offer(item, name, shop_url, url, count, status, minimum, context="", *, all
     }
     if timestamp := _listed_at(item.get("create_time")):
         result["listed_at"] = timestamp
+    if timestamp := _item_updated_at(item):
+        result["product_updated_at"] = timestamp
     if context:
         result["context"] = context
     return result
@@ -221,7 +256,9 @@ def _catalog_16688(url, product_url, name, fetch):
 
     notes = [f"读取整店目录，{len(offers)} 件公开商品"]
     needing_date = [(key, row) for key, row in offers.items()
-                    if row["stock"] is not False and not row.get("listed_at") and tier_for(row["title"])]
+                    if row["stock"] is not False and not row.get("listed_at")
+                    and (tier := tier_for(row["title"]))
+                    and (tier != PLUS_TIER or pricing_window(row["title"])[0] == "到期待核")]
     needing_date.sort(key=lambda item: (item[1]["stock"] is not True, item[1]["price"]))
     for goods_no, row in needing_date[:MAX_DETAIL_REQUESTS]:
         try:
@@ -233,6 +270,8 @@ def _catalog_16688(url, product_url, name, fetch):
                 and _title(detail.get("name")) == row["title"]):
             if timestamp := _listed_at(detail.get("create_time")):
                 row["listed_at"] = timestamp
+            if timestamp := _item_updated_at(detail):
+                row["product_updated_at"] = timestamp
     if len(needing_date) > MAX_DETAIL_REQUESTS:
         notes.append(f"本轮最多补充 {MAX_DETAIL_REQUESTS} 件商品的上架时间")
     return list(offers.values()), notes
@@ -449,13 +488,17 @@ def _structured_offers(data, final_url, name, *, allow_unpriced=False):
             inventory = inventory.get("value") if isinstance(inventory, dict) else None
             quantity = offer.get("eligibleQuantity")
             minimum = quantity.get("minValue") if isinstance(quantity, dict) else None
+            category = item.get("category")
+            category = category.get("name") if isinstance(category, dict) else category
             row = _offer({"name": item.get("name"), "price": offer.get("price")}, name or urlsplit(final_url).hostname,
                          final_url, item_url, inventory, str(offer.get("availability", "")).rsplit("/", 1)[-1],
-                         minimum, allow_unpriced=allow_unpriced)
+                         minimum, _title(category), allow_unpriced=allow_unpriced)
             currency = str(offer.get("priceCurrency") or "").upper()
             if row is None or (row["price"] is not None and not re.fullmatch(r"[A-Z]{3}", currency)):
                 continue
             row["currency"] = currency
+            if timestamp := _item_updated_at(item):
+                row["product_updated_at"] = timestamp
             key = product_key(item_url)
             identity = (item.get("sku"), item.get("productID"), item.get("@id"), offer)
             if key not in rows:

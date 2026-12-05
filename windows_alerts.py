@@ -13,6 +13,7 @@ import sys
 from threading import Event, Lock, Thread
 from time import time
 
+from catalog_rules import TIER_LABELS
 from public_fetch import public_url
 
 
@@ -26,6 +27,7 @@ _ICON_FLAGS, _INFO = 0x87, 0x10  # NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP, 
 _INFO_RESPECT_QUIET = 0x81  # NIIF_INFO | NIIF_RESPECT_QUIET_TIME
 _QUERY_ACCEPTS = 5
 _MAX_ICON_ID = 0xFFFF
+_TIER_NAMES = {str(tier): label for tier, label in TIER_LABELS.items()}
 
 
 @dataclass(frozen=True)
@@ -59,7 +61,7 @@ def _prepare(alert, now=None):
         raise ValueError("提醒已过期")
 
     url = public_url(str(alert.get("url") or ""))
-    tier = {"1": "头车", "2": "二车", "3": "三车"}.get(str(alert.get("tier")))
+    tier = _TIER_NAMES.get(str(alert.get("tier")))
     price = Decimal(str(alert.get("price")))
     if not tier or not price.is_finite() or price < 0:
         raise ValueError("提醒的车次或价格无效")

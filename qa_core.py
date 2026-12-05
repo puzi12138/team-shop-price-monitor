@@ -9,7 +9,9 @@ from urllib.parse import urlsplit
 
 import monitor_core
 import price_source
+from catalog_rules import PLUS_TIER, tier_for
 from public_fetch import PublicFetch, public_url, retry_after
+from shop_catalog import discover_shop
 
 
 BASE = "https://www.16688.com.cn"
@@ -89,6 +91,22 @@ class Fixture:
 
 
 class MonitorAcceptance(unittest.TestCase):
+    def test_original_plus_catalogue_preserves_price_stock_and_purchase_quantity(self):
+        daily = catalog_item("S101", "G1003", "ChatGPT Plus 日抛成品号", 6, 1)
+        daily.pop("create_time")
+        monthly = dict(daily, goods_no="G1004", name="【官方直充】G_PT Plus 月卡", price=99, limit_quantity=2)
+
+        def fetch(url, payload):
+            self.assertEqual(url, BASE + "/shopApi/goods/list")
+            self.assertEqual(payload["shop_no"], "S101")
+            data = {"code": 1, "data": {"list": [daily, monthly]}}
+            return url, "application/json", json.dumps(data).encode()
+
+        rows, _ = discover_shop({"url": BASE + "/shop/S101"}, fetch)
+        self.assertEqual([tier_for(row["title"]) for row in rows], [PLUS_TIER, PLUS_TIER])
+        self.assertEqual([(row["price"], row["min_order_quantity"], row["stock"]) for row in rows],
+                         [(6, 1, True), (99, 2, False)])
+
     def test_price_discovery_rounds_history_and_saved_shops(self):
         fixture = Fixture()
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:

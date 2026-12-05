@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit, urlunsplit
 
+from catalog_rules import PLUS_CONTEXTS, PLUS_TIER, tier_for
 from shop_catalog import BASE_16688, ITEM_16688_PATH, ITEM_SHOP_API_PATH, PLATFORM_16688, PLATFORM_SHOP_API, product_key
 from shop_import import canonical_shop
 
@@ -16,10 +17,10 @@ _POINTER = "https://data.priceai.cc/latest.json"
 _SCHEMA = "price-radar.v1"
 _TEAM = "chatgpt-team-business"
 _PRESETS = {"team_car_rotation": "轮转/定时踢", "team_x5": "5x Team"}
-_CONTEXT_PRIORITY = {_TEAM: 0, "team_car_rotation": 1, "team_x5": 2}
-_DISCOVERY_VERSION = 2
+_CONTEXT_PRIORITY = {_TEAM: 0, "team_car_rotation": 1, "team_x5": 2, **dict.fromkeys(PLUS_CONTEXTS, 0)}
+_DISCOVERY_VERSION = 3
 _RELATED_SLUGS = (
-    "chatgpt-plus", "chatgpt-plus-recharge", "chatgpt-go",
+    *PLUS_CONTEXTS, "chatgpt-go",
     "chatgpt-pro-5x-account", "chatgpt-pro-5x", "chatgpt-pro-20x-account",
     "chatgpt-pro-500-account", "chatgpt-pro-20x", "chatgpt-pro-500",
     "chatgpt-codex-credits", "chatgpt-codex-service",
@@ -118,8 +119,9 @@ def _update_snapshot(fetch, state):
         by_slug = {product["slug"]: product for product in products
                    if isinstance(product, dict) and isinstance(product.get("slug"), str)}
         team = by_slug.get(_TEAM)
+        plus = {slug: by_slug[slug] for slug in PLUS_CONTEXTS if slug in by_slug}
         related = _related_shops(by_slug, team)
-        state.update(snapshot_id=snapshot_id, team=team, discovery_version=_DISCOVERY_VERSION,
+        state.update(snapshot_id=snapshot_id, team=team, plus=plus, discovery_version=_DISCOVERY_VERSION,
                      related=related)
         state.pop("related_count", None)
     state["generated_at"] = pointer.get("generated_at")
@@ -148,7 +150,10 @@ def _ranked_offers(groups):
     for context, group in groups.items():
         for offer in _offers(group):
             if parts := _public_url(offer.get("url")):
-                yield context, group, offer, urlunsplit(parts._replace(fragment=""))
+                # Plus listings can link to different specifications of one product.
+                if context not in PLUS_CONTEXTS:
+                    parts = parts._replace(fragment="")
+                yield context, group, offer, urlunsplit(parts)
 
 
 def _related_shops(by_slug, team):
@@ -254,6 +259,12 @@ def _row(offer, url, context, group, now):
                     if (stamp := _timestamp(offer.get(key))) is not None), None)
     snapshot_at = _timestamp(group.get("generated_at") or group.get("snapshot_generated_at"))
     stock, stale = _stock(offer, seen_at, snapshot_at, now)
+    minimum = offer.get("min_order_quantity")
+    if type(minimum) not in (int, float) or not math.isfinite(minimum) or minimum < 1:
+        minimum = 1
+    available = offer.get("stock_count")
+    if stock is True and type(available) in (int, float) and 0 <= available < minimum:
+        stock = False
     return {
         "title": title.strip(), "url": url, "detail_url": url, "price": price,
         "stock": stock, "currency": currency.upper(), "context": context,
@@ -261,6 +272,7 @@ def _row(offer, url, context, group, now):
         "source_time": seen_at.isoformat() if seen_at else None,
         "source_stale": stale,
         "source_expires_at": offer.get("expires_at"),
+        "min_order_quantity": minimum,
     }
 
 
@@ -277,11 +289,19 @@ def _parse_snapshot(state, now):
     elif missing := [label for key, label in _PRESETS.items() if key not in groups]:
         notes.append(f"PriceAI 当前快照未公开{'、'.join(missing)}预设。")
 
-    for context, group, offer, url in _ranked_offers(groups):
+    plus_groups = state.get("plus")
+    if not isinstance(plus_groups, dict):
+        plus_groups = {}
+    tracked = groups | {slug: plus_groups[slug] for slug in PLUS_CONTEXTS if isinstance(plus_groups.get(slug), dict)}
+    for context, group, offer, url in _ranked_offers(tracked):
         seed = _shop_seed(offer, url)
-        if seed:
+        is_plus = context in PLUS_CONTEXTS
+        if seed and not is_plus:
             seeds.setdefault(seed["url"], seed)
         if context not in _CONTEXT_PRIORITY or not (row := _row(offer, url, context, group, now)):
+            continue
+        tier = tier_for(row["title"], context)
+        if is_plus != (tier == PLUS_TIER):
             continue
         if seed:
             row["shop_url"] = seed["url"]
@@ -289,11 +309,12 @@ def _parse_snapshot(state, now):
             row["source_id"] = offer["source_id"]
         if state.get("error"):
             row.update(stock=None, source_stale=True)
-        old = rows.get(url)
+        key = (url, is_plus)
+        old = rows.get(key)
         if old is None or (not row["source_stale"], _CONTEXT_PRIORITY[context]) > (
             not old["source_stale"], _CONTEXT_PRIORITY[old["context"]]
         ):
-            rows[url] = row
+            rows[key] = row
 
     team_count = len(seeds)
     for seed in state.get("related") or ():

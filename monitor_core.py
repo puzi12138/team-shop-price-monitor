@@ -75,6 +75,20 @@ def amounts(price, minimum, hours):
     return format(total, ".2f"), hourly
 
 
+def _observed_changed(previous_total, previous_currency, previous_stock, total, currency, stock):
+    if previous_stock in (0, 1) and stock in (0, 1) and previous_stock != stock:
+        return True
+    if not (previous_total and total and previous_currency and currency):
+        return False
+    if previous_currency.upper() != currency.upper():
+        return False
+    try:
+        old, current = Decimal(previous_total), Decimal(total)
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    return old.is_finite() and current.is_finite() and old != current
+
+
 def identity(row):
     return (product_key(row["url"]), str(row.get("variant") or ""), row["tier"])
 
@@ -119,9 +133,11 @@ class Monitor:
                     title TEXT, price TEXT, currency TEXT, stock INTEGER, shop TEXT, source TEXT,
                     checked_at TEXT, source_time TEXT, listed_at TEXT, source_stale INTEGER,
                     seen INTEGER, change TEXT, min_qty REAL DEFAULT 1,
+                    product_updated_at TEXT, observed_change_at TEXT,
                     UNIQUE(scope,url,variant,tier));
                 CREATE TABLE IF NOT EXISTS samples(
                     offer_id INTEGER, checked_at TEXT, price TEXT, currency TEXT, stock INTEGER,
+                    total_price TEXT, hourly_price TEXT, product_updated_at TEXT, observed_change_at TEXT,
                     UNIQUE(offer_id, checked_at));
                 CREATE INDEX IF NOT EXISTS by_sample_time ON samples(checked_at);
                 CREATE TABLE IF NOT EXISTS last_comparison(
@@ -134,12 +150,18 @@ class Monitor:
             """)
             db.execute("BEGIN IMMEDIATE")
             self._init_shop_progress(db)
-            if "min_qty" not in {col[1] for col in db.execute("PRAGMA table_info(offers)")}:
+            offer_columns = {col[1] for col in db.execute("PRAGMA table_info(offers)")}
+            if "min_qty" not in offer_columns:
                 db.execute("ALTER TABLE offers ADD COLUMN min_qty REAL DEFAULT 1")
-            old_columns = {col[1] for col in db.execute("PRAGMA table_info(samples)")}
-            for column in ("total_price", "hourly_price"):
-                if column not in old_columns:
+            for column in ("product_updated_at", "observed_change_at"):
+                if column not in offer_columns:
+                    db.execute(f"ALTER TABLE offers ADD COLUMN {column} TEXT")
+            sample_columns = {col[1] for col in db.execute("PRAGMA table_info(samples)")}
+            for column in ("total_price", "hourly_price", "product_updated_at", "observed_change_at"):
+                if column not in sample_columns:
                     db.execute(f"ALTER TABLE samples ADD COLUMN {column} TEXT")
+            if "observed_change_at" not in sample_columns:
+                self._recover_observed_changes(db)
             market_metrics.init_metrics(db)
             # An inherited live cooldown is evidence of a platform response
             # limit. Expired historical cooldowns do not slow a fresh install.
@@ -154,6 +176,26 @@ class Monitor:
                 db.execute("INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)",
                            (url, name, "内置店铺", json.dumps({"name": name, "url": url})))
         self._recover_quote_round()
+
+    @staticmethod
+    def _recover_observed_changes(db):
+        # Prior samples can establish a local change, but cannot establish the shop's edit time.
+        db.create_function("offer_changed", 6, _observed_changed, deterministic=True)
+        db.execute("""WITH observations AS (
+            SELECT offer_id, checked_at, total_price, currency, stock,
+                LAG(total_price) OVER adjacent AS previous_total,
+                LAG(currency) OVER adjacent AS previous_currency,
+                LAG(stock) OVER adjacent AS previous_stock
+            FROM samples WINDOW adjacent AS (PARTITION BY offer_id ORDER BY checked_at)
+        ), changes AS (
+            SELECT offer_id, checked_at FROM observations WHERE
+                offer_changed(previous_total,previous_currency,previous_stock,total_price,currency,stock)
+        ) UPDATE samples SET observed_change_at=checked_at
+            WHERE (offer_id,checked_at) IN (SELECT offer_id,checked_at FROM changes)""")
+        db.execute("""WITH latest AS (
+            SELECT offer_id, MAX(observed_change_at) AS stamp FROM samples
+            WHERE observed_change_at IS NOT NULL GROUP BY offer_id
+        ) UPDATE offers SET observed_change_at=latest.stamp FROM latest WHERE offers.id=latest.offer_id""")
 
     def _recover_quote_round(self):
         with self.connect() as db:
@@ -380,35 +422,47 @@ class Monitor:
                 min_qty = row.get("min_order_quantity") or 1
                 source_time = str(row.get("source_time") or "")
                 listed_at = str(row.get("listed_at") or "")
+                product_updated_at = row.get("product_updated_at") or None
                 stale = int(bool(row.get("source_stale")))
                 identical_snapshot = (source == PRICEAI and source_time and old and
                                       old["source_time"] == source_time and old["stock"] == stock and
                                       old["price"] == price and old["currency"] == currency)
                 change = old["change"] if identical_snapshot else movement(old, price, currency)
+                sample = not (failed or identical_snapshot or stale or row.get("snapshot_reused"))
+                event_at = None
+                if sample:
+                    _, hours, _ = pricing_window(title, listed_at or None, moment)
+                    total, hourly = amounts(price, min_qty, hours)
+                    if old:
+                        previous = db.execute("""SELECT total_price,currency,stock FROM samples
+                            WHERE offer_id=? AND checked_at<? ORDER BY checked_at DESC LIMIT 1""",
+                            (old["id"], checked)).fetchone()
+                        if previous and _observed_changed(*previous, total, currency, stock):
+                            event_at = checked
+                observed_change_at = max(event_at or "", old["observed_change_at"] or "") if old else event_at
                 db.execute("""INSERT INTO offers(scope,url,variant,tier,title,price,currency,stock,shop,source,
-                    checked_at,source_time,listed_at,source_stale,seen,change,min_qty)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+                    checked_at,source_time,listed_at,source_stale,seen,change,min_qty,product_updated_at,observed_change_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)
                     ON CONFLICT(scope,url,variant,tier) DO UPDATE SET title=excluded.title,price=excluded.price,
                     currency=excluded.currency,stock=excluded.stock,shop=excluded.shop,checked_at=excluded.checked_at,
                     source_time=excluded.source_time,listed_at=excluded.listed_at,source_stale=excluded.source_stale,
-                    seen=1,change=excluded.change,min_qty=excluded.min_qty""",
+                    seen=1,change=excluded.change,min_qty=excluded.min_qty,
+                    product_updated_at=excluded.product_updated_at,observed_change_at=excluded.observed_change_at""",
                     (scope, url, variant, tier, title, price, currency, stock, shop, source, checked, source_time,
-                     listed_at, stale, change, min_qty))
+                     listed_at, stale, change, min_qty, product_updated_at, observed_change_at or None))
                 offer_id = old["id"] if old else db.execute("SELECT last_insert_rowid()").fetchone()[0]
-                if round_active and not (failed or stale or identical_snapshot or row.get("snapshot_reused")):
+                if round_active and sample:
                     db.execute("INSERT OR IGNORE INTO quote_round_offers VALUES(?)", (offer_id,))
                 if observed is not None and not stale:
                     observed.append(dict(row, id=offer_id, tier=tier, url=url, variant=variant, title=title, shop=shop,
                                          source=source, scope=scope, price=price, currency=currency,
                                          stock=None if stock is None else bool(stock), min_qty=min_qty))
-                if not identical_snapshot and not stale:
-                    _, hours, _ = pricing_window(title, listed_at or None, moment)
-                    total, hourly = amounts(price, min_qty, hours)
+                if sample:
                     db.execute("""INSERT OR REPLACE INTO samples(offer_id,checked_at,price,currency,stock,
-                        total_price,hourly_price) VALUES (?,?,?,?,?,?,?)""",
-                               (offer_id, checked, price, currency, stock, total, hourly))
+                        total_price,hourly_price,product_updated_at,observed_change_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                               (offer_id, checked, price, currency, stock, total, hourly, product_updated_at, event_at))
                 count += 1
-            prefix = "读取失败" if failed else f"读到 {len(rows)} 条商品，头／二／三车 {count} 条"
+            prefix = "读取失败" if failed else f"读到 {len(rows)} 条商品，头／二／三车及 Plus {count} 条"
             message = " · ".join([prefix] + [short_message(n) for n in notes if n])
             if supplement:
                 previous = db.execute("SELECT message FROM sources WHERE scope=?", (scope,)).fetchone()
@@ -752,6 +806,8 @@ class Monitor:
                 if match and same_title(match["title"], q["title"]):
                     if match.get("listed_at"):
                         q["listed_at"] = match["listed_at"]
+                    if match.get("product_updated_at"):
+                        q["product_updated_at"] = match["product_updated_at"]
                     q["min_order_quantity"] = match["min_qty"]
             report(self._record(PRICEAI, PRICEAI, quotes, agg_notes, failed=aggregate_failed, observed=observed,
                                 quote_revision=quote_revision, sampled_at=aggregate_at))
@@ -819,6 +875,15 @@ class Monitor:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             return market_metrics.set_alert_preferences(db, threshold, inclusive, enabled)
+
+    def alert_preferences_by_tier(self):
+        with self.connect() as db:
+            return market_metrics.alert_preferences_by_tier(db)
+
+    def set_alert_preferences_by_tier(self, rules):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return market_metrics.set_alert_preferences_by_tier(db, rules)
 
     def alerts(self, tier=None):
         with self.connect() as db:
@@ -909,8 +974,8 @@ class Monitor:
     def history(self, row):
         with self.connect() as db:
             records = [dict(r) for r in db.execute(
-                """SELECT checked_at,price,currency,stock,total_price,hourly_price FROM samples
-                   WHERE offer_id=? ORDER BY checked_at DESC""", (row["id"],))]
+                """SELECT checked_at,price,currency,stock,total_price,hourly_price,product_updated_at,observed_change_at
+                   FROM samples WHERE offer_id=? ORDER BY checked_at DESC""", (row["id"],))]
         for r in records:
             r["stock"] = None if r["stock"] is None else bool(r["stock"])
         return records
@@ -944,7 +1009,8 @@ class Monitor:
         tables = "offers o CROSS JOIN samples s" if tier is not None or source or term else "samples s JOIN offers o"
         where = " AND ".join(clauses)
         query = f"""SELECT s.offer_id,o.url,o.tier,o.title,o.shop,o.source,
-                    s.checked_at,s.price,s.currency,s.stock,s.total_price,s.hourly_price
+                    s.checked_at,s.price,s.currency,s.stock,s.total_price,s.hourly_price,
+                    s.product_updated_at,s.observed_change_at
                     FROM {tables} ON o.id=s.offer_id WHERE {where}
                     ORDER BY s.checked_at DESC,s.offer_id DESC LIMIT ?"""
         parameters.append(max(1, min(limit, 501)))

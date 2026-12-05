@@ -1,8 +1,10 @@
 """Persist price minima and confirmed low-price notifications."""
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
+from catalog_rules import TIER_LABELS
 import mail_delivery
 
 
@@ -36,6 +38,11 @@ def init_metrics(db):
         inclusive INTEGER NOT NULL, enabled INTEGER NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO market_alert_preferences VALUES(1,?,0,1)",
                (format(PRICE_LIMIT, ".2f"),))
+    db.execute("""CREATE TABLE IF NOT EXISTS market_alert_rules(
+        tier INTEGER PRIMARY KEY, threshold TEXT NOT NULL, inclusive INTEGER NOT NULL, enabled INTEGER NOT NULL)""")
+    db.executemany("""INSERT OR IGNORE INTO market_alert_rules(tier,threshold,inclusive,enabled)
+        SELECT ?,threshold,inclusive,enabled FROM market_alert_preferences WHERE id=1""",
+        ((tier,) for tier in TIER_LABELS))
     db.execute("""CREATE TABLE IF NOT EXISTS market_alert_state(
         product_key TEXT PRIMARY KEY, in_stock INTEGER NOT NULL, price TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS market_alerts(
@@ -63,10 +70,17 @@ def _amount(value):
     return None
 
 
+def alert_preferences_by_tier(db):
+    return {
+        row["tier"]: {"threshold": row["threshold"], "inclusive": bool(row["inclusive"]),
+                      "enabled": bool(row["enabled"])}
+        for row in db.execute("SELECT tier,threshold,inclusive,enabled FROM market_alert_rules ORDER BY tier")
+    }
+
+
 def alert_preferences(db):
-    record = db.execute("SELECT threshold,inclusive,enabled FROM market_alert_preferences WHERE id=1").fetchone()
-    return {"threshold": record["threshold"], "inclusive": bool(record["inclusive"]),
-            "enabled": bool(record["enabled"])}
+    """Read the first car's rule for callers of the original global interface."""
+    return alert_preferences_by_tier(db)[1]
 
 
 def _meets_threshold(total, preferences):
@@ -75,7 +89,7 @@ def _meets_threshold(total, preferences):
             (total <= threshold if preferences["inclusive"] else total < threshold))
 
 
-def set_alert_preferences(db, threshold, inclusive=False, enabled=True):
+def _validated_alert_rule(threshold, inclusive, enabled):
     try:
         amount = Decimal(str(threshold).strip())
         if not amount.is_finite() or not 0 <= amount <= 1_000_000_000 or amount != amount.quantize(Decimal(".01")):
@@ -84,31 +98,62 @@ def set_alert_preferences(db, threshold, inclusive=False, enabled=True):
         raise ValueError("请输入非负的提醒价格，最多保留两位小数。") from None
     if not isinstance(inclusive, bool) or not isinstance(enabled, bool):
         raise ValueError("提醒设置无效。")
-    settings = {"threshold": format(abs(amount), ".2f"), "inclusive": inclusive, "enabled": enabled}
-    previous = alert_preferences(db)
-    if settings == previous:
-        return settings
+    return {"threshold": format(abs(amount), ".2f"), "inclusive": inclusive, "enabled": enabled}
 
-    db.execute("UPDATE market_alert_preferences SET threshold=?,inclusive=?,enabled=? WHERE id=1",
-               (settings["threshold"], inclusive, enabled))
+
+def set_alert_preferences(db, threshold, inclusive=False, enabled=True):
+    """Apply one common rule through the original global interface."""
+    settings = _validated_alert_rule(threshold, inclusive, enabled)
+    _save_alert_rules(db, dict.fromkeys(TIER_LABELS, settings))
+    return settings
+
+
+def set_alert_preferences_by_tier(db, rules):
+    if not isinstance(rules, Mapping):
+        raise ValueError("提醒设置无效。")
+    settings = {}
+    for tier, rule in rules.items():
+        if type(tier) is not int or tier not in TIER_LABELS:
+            raise ValueError("请选择有效的商品类别。")
+        if not isinstance(rule, Mapping) or set(rule) != {"threshold", "inclusive", "enabled"}:
+            raise ValueError("提醒设置无效。")
+        settings[tier] = _validated_alert_rule(**rule)
+    return _save_alert_rules(db, settings)
+
+
+def _save_alert_rules(db, updates):
+    previous = alert_preferences_by_tier(db)
+    for tier, settings in updates.items():
+        _update_alert_rule(db, tier, previous[tier], settings)
+    return previous | updates
+
+
+def _update_alert_rule(db, tier, previous, settings):
+    if settings == previous:
+        return
+
+    enabled = settings["enabled"]
+    db.execute("UPDATE market_alert_rules SET threshold=?,inclusive=?,enabled=? WHERE tier=?",
+               (settings["threshold"], settings["inclusive"], enabled, tier))
     # Forget only the deduplication entries for prices newly covered by the
-    # rule. Their next confirmed round can then generate a new notification.
+    # rule. Existing product keys store [url, variant, tier].
     if enabled:
-        records = db.execute("SELECT product_key,price FROM market_alert_state WHERE in_stock=1").fetchall()
+        records = db.execute("""SELECT product_key,price FROM market_alert_state WHERE in_stock=1
+            AND CASE WHEN json_valid(product_key) THEN json_extract(product_key,'$[2]') END=?""", (tier,)).fetchall()
         db.executemany("DELETE FROM market_alert_state WHERE product_key=?",
                        ((record["product_key"],) for record in records
                         if _meets_threshold(_amount(record["price"]), settings)
                         and not _meets_threshold(_amount(record["price"]), previous)))
     reason = "低价提醒已暂停" if not enabled else "现价未满足新的提醒条件"
-    records = db.execute("SELECT id,price FROM market_alerts WHERE state IN ('pending','submitting')").fetchall()
+    records = db.execute("""SELECT id,price FROM market_alerts WHERE tier=?
+        AND state IN ('pending','submitting')""", (tier,)).fetchall()
     db.executemany("UPDATE market_alerts SET state='closed',delivery=? WHERE id=?",
                    ((reason, record["id"]) for record in records
                     if not _meets_threshold(_amount(record["price"]), settings)))
     if enabled:
-        mail_delivery.filter_pending(db, lambda price: _meets_threshold(_amount(price), settings))
+        mail_delivery.filter_pending(db, tier, lambda price: _meets_threshold(_amount(price), settings))
     else:
-        mail_delivery.cancel_pending(db, reason)
-    return settings
+        mail_delivery.cancel_pending(db, reason, tier=tier)
 
 
 def _beijing_text(timestamp):
@@ -197,7 +242,7 @@ def finish_round(db, rows, now):
     if not updated:
         return
     revision = db.execute("SELECT revision FROM market_round WHERE id=1").fetchone()[0]
-    preferences = alert_preferences(db)
+    preferences = alert_preferences_by_tier(db)
     email_enabled = mail_delivery.enabled(db)
     bucket = _minimum_bucket(db, timestamp)
     cutoff = timestamp - HISTORY_SECONDS
@@ -228,7 +273,7 @@ def finish_round(db, rows, now):
         qualifier = row.get("qualifier") or ""
         eligible = row["eligible"] and not qualifier
         if eligible:
-            _record_available(db, row, total, revision, timestamp, expires_at, preferences, email_enabled)
+            _record_available(db, row, total, revision, timestamp, expires_at, preferences[row["tier"]], email_enabled)
         if row.get("total_eligible", eligible):
             candidates = [("total", total, qualifier)]
         else:
@@ -253,8 +298,8 @@ def finish_round(db, rows, now):
 
 def trend(db, tier, metric, now):
     """Return observed minima. A bucket without a valid observation is absent."""
-    if tier not in (1, 2, 3) or metric not in ("total", "hourly"):
-        raise ValueError("请选择有效的车次和价格类型")
+    if tier not in TIER_LABELS or metric not in ("total", "hourly"):
+        raise ValueError("请选择有效的商品类别和价格类型")
     cutoff = now.timestamp() - HISTORY_SECONDS
     records = db.execute("""SELECT bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds
         FROM market_minimums WHERE tier=? AND metric=? AND observed_at>=? ORDER BY bucket""",

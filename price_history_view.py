@@ -1,15 +1,36 @@
 """A browsable view of locally persisted price samples."""
 
+from datetime import datetime, timedelta, timezone
 import tkinter as tk
 from tkinter import ttk
 
+from catalog_rules import TIER_LABELS
 
+
+BEIJING = timezone(timedelta(hours=8))
 PAGE_SIZE = 200
-PERIODS = {"近10小时": 10, "近24小时": 24, "近7天": 168, "近14天": 336}
-TIERS = {"全部车次": None, "头车": 1, "二车": 2, "三车": 3}
-TIER_NAMES = {number: name for name, number in TIERS.items() if number is not None}
+PERIODS = {
+    "近10小时": 10, "近24小时": 24, "近2天": 48, "近3天": 72,
+    "近4天": 96, "近5天": 120, "近7天": 168, "近14天": 336,
+}
+ALL_TIERS = "全部类别"
+TIER_VALUES = {name: tier for tier, name in TIER_LABELS.items()}
+TIERS = {ALL_TIERS: None, **TIER_VALUES}
 SOURCES = {"全部来源": None, "店铺": "店铺", "PriceAI": "PriceAI"}
 STOCKS = {"全部库存": "all", "有货": "in", "缺货": "out", "库存未知": "unknown"}
+
+
+def beijing_time(value):
+    try:
+        moment = datetime.fromisoformat(str(value or "").strip())
+        return moment.astimezone(BEIJING) if moment.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def product_update_label(row, empty="未提供"):
+    moment = beijing_time(row.get("product_updated_at"))
+    return f"{moment:%Y-%m-%d %H:%M:%S}" if moment else empty
 
 
 def _stock_label(value):
@@ -41,13 +62,15 @@ class PriceHistoryView(ttk.Frame):
 
     columns = (
         ("checked_at", "采样时间（北京）", 150, "center"),
-        ("tier", "车次", 54, "center"),
+        ("tier", "类别", 60, "center"),
         ("total", "总价", 120, "e"),
         ("hourly", "每小时估价", 100, "e"),
         ("title", "商品", 308, "w"),
         ("stock", "采样库存", 86, "center"),
         ("shop", "店铺", 124, "w"),
         ("source", "来源", 76, "center"),
+        ("product_updated_at", "商品更新时间（北京）", 180, "center"),
+        ("observed_change_at", "本机记录变动（北京）", 180, "center"),
     )
 
     def __init__(self, parent, api, px, open_url):
@@ -56,7 +79,7 @@ class PriceHistoryView(ttk.Frame):
         self.px = px
         self.open_url = open_url
         self.period = tk.StringVar(self, value="近14天")
-        self.tier = tk.StringVar(self, value="全部车次")
+        self.tier = tk.StringVar(self, value=ALL_TIERS)
         self.source = tk.StringVar(self, value="全部来源")
         self.stock = tk.StringVar(self, value="全部库存")
         self.search = tk.StringVar(self)
@@ -89,7 +112,7 @@ class PriceHistoryView(ttk.Frame):
         toolbar.pack(fill="x")
         filter_groups = (
             self._select(toolbar, "采样范围", self.period, PERIODS, 0, 9),
-            self._select(toolbar, "车次", self.tier, TIERS, 1, 8),
+            self._select(toolbar, "类别", self.tier, TIERS, 1, 8),
             self._select(toolbar, "来源", self.source, SOURCES, 2, 8),
             self._select(toolbar, "库存", self.stock, STOCKS, 3, 8),
         )
@@ -125,8 +148,8 @@ class PriceHistoryView(ttk.Frame):
             self.table.heading(key, text=label, anchor=anchor)
             self.table.column(key, width=self.px(width), minwidth=self.px(135 if key == "title" else width),
                               anchor=anchor, stretch=key == "title")
-        self.table.tag_configure("alternate", background="#F8FAF7")
-        self.table.tag_configure("unconfirmed", foreground="#586760")
+        self.table.tag_configure("alternate", background="#F7F9FC")
+        self.table.tag_configure("unconfirmed", foreground="#526279")
         self.table.bind("<<TreeviewSelect>>", self._selection)
         self.table.bind("<Double-Button-1>", self._open_clicked)
         self.table.bind("<Return>", lambda _event: self._open_selected())
@@ -169,7 +192,12 @@ class PriceHistoryView(ttk.Frame):
     def _selection(self, *_):
         row = self._selected()
         self.open_button.configure(state="normal" if row and row.get("url") else "disabled")
-        self.detail.set(" · ".join(filter(None, (row.get("shop"), row.get("title")))) if row else "")
+        self.detail.set(
+            " · ".join(filter(None, (row.get("shop"), row.get("title"),
+                                     f"商品更新时间（北京） {product_update_label(row, '未记录')}",
+                                     f"本机记录变动 {row.get('observed_change_at') or '未记录'}")))
+            if row else ""
+        )
 
     def _open_selected(self):
         row = self._selected()
@@ -220,9 +248,10 @@ class PriceHistoryView(ttk.Frame):
             tags = ("alternate",) if index % 2 else ()
             if row.get("stock") is not True:
                 tags += ("unconfirmed",)
-            values = (row["checked_at"], TIER_NAMES.get(row.get("tier"), "—"),
+            values = (row["checked_at"], TIER_LABELS.get(row.get("tier"), "—"),
                       _total(row), _price(row, "hourly_price"), row.get("title") or "—",
-                      _stock_label(row.get("stock")), row.get("shop") or "—", row.get("source") or "—")
+                      _stock_label(row.get("stock")), row.get("shop") or "—", row.get("source") or "—",
+                      product_update_label(row, "未记录"), row.get("observed_change_at") or "—")
             item = self.table.insert("", "end", values=values, tags=tags)
             self.rows[item] = row
             if selected and row["offer_id"] == selected["offer_id"] and row["checked_at"] == selected["checked_at"]:

@@ -30,6 +30,8 @@ class AlertTests(unittest.TestCase):
         self.assertIn("样本店铺", quote.body)
         head = native._prepare(listing(tier=1, title="5x Team 头车"), now)
         self.assertIn("头车", head.title)
+        plus = native._prepare(listing(tier=4, title="ChatGPT Plus 代充"), now)
+        self.assertIn("Plus低价提醒", plus.title)
         self.assertEqual(native._prepare(listing(), now).expires, (now + timedelta(minutes=20)).timestamp())
         with self.assertRaises(ValueError):
             native._prepare(listing(expires_at=now.isoformat()), now)

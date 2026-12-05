@@ -150,6 +150,32 @@ class EmailDeliveryTests(unittest.TestCase):
         self.assertEqual(self.monitor.alerts()[0]["delivery"], "已提交 Windows")
 
     @unittest.skipUnless(sys.platform == "win32", "Windows user DPAPI")
+    def test_category_rule_changes_cancel_only_matching_pending_emails(self):
+        self.configure()
+        self.fixture.store_rows = [
+            item("G8201", 12, tier=1), item("G8202", 13), item("G8203", 12, tier=3),
+            item("G8204", 30, title="ChatGPT Plus 充值"),
+        ]
+        self.monitor.set_alert_preferences_by_tier({4: {"threshold": "31", "inclusive": False, "enabled": True}})
+        self.sample(0)
+        self.assertEqual(len(self.rows()), 4)
+        self.monitor.set_alert_preferences_by_tier({
+            2: {"threshold": "13", "inclusive": False, "enabled": True},
+            3: {"threshold": "15", "inclusive": False, "enabled": False},
+        })
+        self.deliver()
+        subjects = [call.args[0]["Subject"] for call in self.smtp.send_message.call_args_list]
+        self.assertCountEqual(subjects, ["头车到价提醒 · ¥12.00", "Plus到价提醒 · ¥30.00"])
+        self.assertEqual(self.monitor.alerts(2)[0]["email_delivery"], "邮件已取消")
+        self.assertEqual(self.monitor.alerts(3)[0]["email_delivery"], "邮件已取消")
+
+        self.monitor.set_alert_preferences_by_tier({2: {"threshold": "13", "inclusive": True, "enabled": True}})
+        self.sample(5)
+        self.deliver()
+        self.assertEqual(self.smtp.send_message.call_count, 3)
+        self.assertEqual(self.smtp.send_message.call_args.args[0]["Subject"], "二车到价提醒 · ¥13.00")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows user DPAPI")
     def test_three_explicit_transient_failures_and_an_ambiguous_submission_are_terminal(self):
         self.configure()
         self.smtp.send_message.side_effect = smtplib.SMTPDataError(451, b"Try later")

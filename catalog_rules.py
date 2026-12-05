@@ -5,9 +5,12 @@ from datetime import date, datetime, time, timedelta, timezone
 
 
 BEIJING = timezone(timedelta(hours=8))
+TIER_LABELS = {1: "头车", 2: "二车", 3: "三车", 4: "Plus"}
+PLUS_TIER = 4
+PLUS_CONTEXTS = ("chatgpt-plus", "chatgpt-plus-recharge")
 _SIMPLIFIED = str.maketrans(
-    "車輪兩點時號開發貨後單質結團頭標準員帳賬資試兌換賣無沒過當購買錄啟長終個鐘間",
-    "车轮两点时号开发货后单质结团头标准员账账资试兑换卖无没过当购买录启长终个钟间",
+    "車輪兩點時號開發貨後單質結團頭標準員帳賬資試兌換賣無沒過當購買錄啟長終個鐘間訂閱碼僅費課軟",
+    "车轮两点时号开发货后单质结团头标准员账账资试兑换卖无没过当购买录启长终个钟间订阅码仅费课软",
 )
 _NUMBERS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}
 _ORDINAL = r"[0-9一二两三四五]"
@@ -25,6 +28,32 @@ _NEGATED_CAR = re.compile(
 _OTHER_PRODUCT = re.compile(
     r"资格号|试用资格|标准席位|成员账号|母号|子号|兑换码|剪映"
     r"|(?<![a-z0-9])(?:cdk|claude|gemini|capcut|midjourney|grok|cursor|telegram|netflix|k12)(?![a-z0-9])"
+)
+_CHATGPT = r"(?:chat[\s._-]*gpt|g[\s._-]*p[\s._-]*t|gt[\s._-]*p|open[\s._-]*ai)"
+_PLUS = re.compile(rf"(?<![a-z0-9])(?:(?P<chatgpt>{_CHATGPT})[\s._:/-]*)?plus(?![a-z0-9])")
+_PLUS_CATEGORY = re.compile(
+    rf"{_CHATGPT}[\s._:/-]*plus(?:\s*(?:会员|订阅|试用订阅|正价代充|代充|充值|成品号|账号|账户|月卡))?"
+)
+_TEAM_CONTEXT = re.compile(r"(?<![a-z0-9])(?:team|business|k12)(?![a-z])")
+_PLUS_DELIVERY = re.compile(
+    r"会员|订阅|成品|充值|代充|直充|卡充|代开|月卡|季卡|年卡|周卡|日卡|日抛|周抛|账密|卡密|开通|兑换码"
+    r"|(?<![a-z0-9])cdk(?![a-z0-9])"
+)
+_PLUS_OFFER_SIGNAL = re.compile(
+    r"成品号|手搓|首登|账密|日抛|周抛|菲区|菲律宾|巴西|接[码马🐴🐎]"
+    r"|(?<![a-z0-9])(?:2fa|codex|pix|upi|gopay|ideal)(?![a-z0-9])"
+)
+_PLUS_UNRELATED = re.compile(
+    r"剪映|京东|迅雷|百度网盘|夸克|优酷|芒果|爱奇艺|腾讯视频|饿了么|微软|索尼|酷狗|酷我|网易云|迪士尼"
+    r"|(?<![a-z0-9])(?:claude|gemini|capcut|grok|cursor|perplexity|telegram|netflix|midjourney|"
+    r"spotify|youtube|discord|apple (?:tv|one)|canva|deepseek|disney|playstation|ps\s*plus|"
+    r"microsoft|copilot|wps|iphone)(?![a-z0-9])"
+)
+_PLUS_NOT_DELIVERY = re.compile(
+    r"资格号|试用资格|半价资格|普号|白号|反代|无账密|中转|镜像站|补差价|仅供测试|请勿下单|教程"
+    r"|(?:不(?:含|带|送|包含|提供)|无|非)\s*(?:chatgpt\s*|gpt\s*)?plus(?![a-z0-9])"
+    r"|(?:半价|试用)\s*(?:优惠)?(?:链接|券|权限|资格)"
+    r"|(?<![a-z0-9])(?:free\s*号|api|sub2\s*/\s*cpa)(?![a-z0-9])"
 )
 _MULTIPLIER = re.compile(
     r"(?<![\d.])(?P<amount>\d+(?:\.\d+)?)\s*(?:倍(?:率|额度)?|×|x(?=$|[^a-z0-9]|team|business|gpt))"
@@ -99,14 +128,34 @@ def _normalized(value):
     return unicodedata.normalize("NFKC", str(value or "")).translate(_SIMPLIFIED).casefold()
 
 
+def _plus_offer(text, category):
+    if _PLUS_NOT_DELIVERY.search(text) or _PLUS_UNRELATED.search(text):
+        return False
+    markers = list(_PLUS.finditer(text))
+    explicit = any(match["chatgpt"] for match in markers)
+    if explicit:
+        return True
+    category_is_plus = category in PLUS_CONTEXTS or _PLUS_CATEGORY.fullmatch(category) is not None
+    labelled_offer = markers and _PLUS_OFFER_SIGNAL.search(text)
+    return bool((category_is_plus or labelled_offer) and _PLUS_DELIVERY.search(text)
+                and not _PLUS_UNRELATED.search(category))
+
+
 def tier_for(title, context=""):
-    """Return an explicitly identified ChatGPT Team car tier."""
+    """Return a ChatGPT Team car tier or a Plus offer with subscription entitlement."""
     text = _normalized(title)
     category = _normalized(context)
     car_markers = _CAR.findall(text) + _CAR_NUMBER.findall(text)
     car_numbers = {_NUMBERS[marker] if marker in _NUMBERS else int(marker) for marker in car_markers}
     if _HEAD_CAR.search(text):
         car_numbers.add(1)
+    if _plus_offer(text, category):
+        team_label = _TEAM_CONTEXT.search(text)
+        if not car_numbers and not _OTHER_CAR.search(text) and not team_label:
+            return PLUS_TIER
+        # A non-Team product category cannot turn an ambiguous listing into a car.
+        if _PLUS.search(text) or not team_label:
+            return None
     if car_numbers not in ({1}, {2}, {3}) or _OTHER_CAR.search(text) or _NEGATED_CAR.search(text):
         return None
     if _OTHER_PRODUCT.search(text) or _OTHER_PRODUCT.search(category):

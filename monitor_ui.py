@@ -13,24 +13,23 @@ import webbrowser
 
 from email_settings_view import EmailSettingsPanel
 from market_metrics import REFRESH_SECONDS
-from price_history_view import PriceHistoryView
-from trend_view import TrendView
+from price_history_view import (ALL_TIERS, TIER_VALUES, PriceHistoryView,
+                                beijing_time, product_update_label)
+from trend_view import SERIES, TrendView
 
 
 BEIJING = timezone(timedelta(hours=8))
-BACKGROUND = "#F7F7F2"
+BACKGROUND = "#F4F6FA"
 SURFACE = "#FFFFFF"
-TEXT = "#202824"
-MUTED = "#586760"
-ACCENT = "#285A45"
-ACCENT_DARK = "#204836"
-BORDER = "#DCE3D9"
-QUIET = "#EEF2EB"
-ALTERNATE = "#F8FAF7"
-ACTIVE = "#E4EDE4"
+TEXT = "#15253B"
+MUTED = "#526279"
+ACCENT = "#284F9B"
+ACCENT_DARK = "#1D3E81"
+BORDER = "#DDE4EE"
+QUIET = "#EBF0F8"
+ALTERNATE = "#F7F9FC"
+ACTIVE = "#E5EDFA"
 ERROR = "#A43437"
-ALL_TIERS = "全部车次"
-TIER_VALUES = {"头车": 1, "二车": 2, "三车": 3}
 TIER_NAMES = {str(tier): name for name, tier in TIER_VALUES.items()}
 TREND_ALL = "全部报价"
 TREND_FILTERS = {
@@ -44,16 +43,22 @@ REMAINING_FILTERS = {
     "剩余 ≤ 6 小时": 6,
     "剩余 ≤ 10 小时": 10,
     "剩余 ≤ 24 小时": 24,
+    "剩余 ≤ 2 天": 48,
+    "剩余 ≤ 3 天": 72,
+    "剩余 ≤ 4 天": 96,
+    "剩余 ≤ 5 天": 120,
 }
 
 QUOTE_COLUMNS = (
-    ("tier", "车次", 56, "center"),
+    ("tier", "类别", 60, "center"),
     ("shop", "店铺", 116, "w"),
     ("title", "商品", 290, "w"),
     ("total_price", "总价", 86, "e"),
     ("hourly_price", "每小时估价", 100, "e"),
     ("stock", "库存", 84, "center"),
     ("source", "来源", 74, "center"),
+    ("product_updated_at", "商品更新时间（北京）", 184, "center"),
+    ("observed_change_at", "本机记录变动（北京）", 184, "center"),
     ("trend", "曲线比对", 98, "center"),
     ("status", "状态", 138, "w"),
     ("change", "变动", 82, "center"),
@@ -76,14 +81,16 @@ STATUS_COLUMNS = (
     ("message", "结果", 530, "w"),
 )
 HISTORY_COLUMNS = (
-    ("checked_at", "本机采样（北京）", 190, "center"),
-    ("total_price", "总价", 158, "e"),
-    ("hourly_price", "每小时估价", 132, "e"),
-    ("stock", "库存", 106, "center"),
+    ("checked_at", "本机采样（北京）", 150, "center"),
+    ("product_updated_at", "商品更新时间（北京）", 174, "center"),
+    ("observed_change_at", "本机记录变动（北京）", 174, "center"),
+    ("total_price", "总价", 88, "e"),
+    ("hourly_price", "每小时估价", 105, "e"),
+    ("stock", "库存", 82, "center"),
 )
 ALERT_COLUMNS = (
     ("checked_at", "时间（北京）", 148, "center"),
-    ("tier", "车次", 52, "center"),
+    ("tier", "类别", 58, "center"),
     ("price", "总价", 76, "e"),
     ("delivery", "Windows 通知", 117, "w"),
     ("title", "商品", 252, "w"),
@@ -169,16 +176,10 @@ def _quote_key(row):
 
 
 def _source_time(row):
-    value = str(row.get("source_time") or "").strip()
-    if row.get("source") != "PriceAI" or not value:
+    if row.get("source") != "PriceAI":
         return ""
-    if value.endswith("Z"):
-        value = value[:-1] + "+00:00"
-    try:
-        moment = datetime.fromisoformat(value)
-        return moment.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S") if moment.tzinfo else ""
-    except (ValueError, OverflowError):
-        return ""
+    moment = beijing_time(row.get("source_time"))
+    return f"{moment:%Y-%m-%d %H:%M:%S}" if moment else ""
 
 
 def _public_url(value):
@@ -234,14 +235,19 @@ class DesktopMonitor:
         self.status_detail = tk.StringVar(window)
         self.alert_detail = tk.StringVar(window)
         self.alert_summary = tk.StringVar(window)
-        self.alert_threshold = tk.StringVar(window, value="15.00")
-        self.alert_enabled = tk.BooleanVar(window, value=True)
-        self.alert_inclusive = tk.BooleanVar(window, value=False)
-        self.alert_rule_text = tk.StringVar(window, value="提醒设置")
-        self.alert_settings_status = tk.StringVar(window, value="确认有货才提醒 · 下轮采样生效")
+        self.alert_rule_vars = {
+            tier: dict(threshold=tk.StringVar(window), inclusive=tk.BooleanVar(window),
+                       enabled=tk.BooleanVar(window))
+            for tier in TIER_VALUES.values()
+        }
+        self.alert_saved_rules = {}
+        self.alert_rule_entries = {}
+        self.alert_rule_widgets = []
+        self.alert_rule_text = tk.StringVar(window, value="提醒规则")
+        self.alert_settings_status = tk.StringVar(window)
         self.alert_settings_busy = False
+        self.setting_alert_rules = False
         self.navigation = {}
-        self.rail_navigation = None
         self._style()
         self._build()
         self._load_alert_preferences()
@@ -253,13 +259,13 @@ class DesktopMonitor:
 
     def _style(self):
         window = self.window
-        window.title("头车 · 二车 · 三车价格监控")
+        window.title("头车 · 二车 · 三车 · Plus 价格监控")
         window.configure(background=BACKGROUND)
         self.dpi_scale = max(1, window.winfo_fpixels("1i") / 96)
         available_width = window.winfo_screenwidth()
         available_height = window.winfo_screenheight()
         window.minsize(min(self._px(650), int(available_width * .96)),
-                       min(self._px(555), int(available_height * .87)))
+                       min(self._px(580), int(available_height * .87)))
         width = min(self._px(1312), int(available_width * .94))
         height = min(self._px(820), int(available_height * .87))
         window.geometry(f"{width}x{height}")
@@ -282,14 +288,18 @@ class DesktopMonitor:
         style.configure("CardMuted.TLabel", background=SURFACE, foreground=MUTED)
         style.configure("Muted.TLabel", foreground=MUTED)
         style.configure("Title.TLabel", font=(family, 17, "bold"))
+        style.configure("Brand.TLabel", background=SURFACE, font=(family, 15, "bold"), foreground=TEXT)
+        style.configure("PageHeading.TLabel", font=(family, 13, "bold"), foreground=TEXT)
         style.configure("Section.TLabel", background=SURFACE, font=(family, 11, "bold"), foreground=TEXT)
         style.configure("CardError.TLabel", background=SURFACE, foreground=ERROR)
+        style.configure("InlineError.TLabel", foreground=ERROR)
         style.configure("TCheckbutton", background=SURFACE, foreground=TEXT,
-                        padding=(px(3), 0), indicatorcolor=SURFACE, indicatormargin=(0, 0, px(4), 0))
-        style.map("TCheckbutton", background=[("active", SURFACE)], indicatorcolor=[("selected", ACTIVE)])
-        style.configure("Header.TCheckbutton", background=BACKGROUND, foreground=MUTED, padding=0)
-        style.map("Header.TCheckbutton", background=[("active", BACKGROUND)],
-                  foreground=[("active", TEXT)], indicatorcolor=[("selected", ACTIVE)])
+                        padding=(px(3), 0))
+        style.map("TCheckbutton", background=[("active", SURFACE)], foreground=[("disabled", MUTED)])
+        self._style_checkbox(style)
+        style.configure("Header.TCheckbutton", background=SURFACE, foreground=MUTED, padding=0)
+        style.map("Header.TCheckbutton", background=[("active", SURFACE)],
+                  foreground=[("active", TEXT)])
         style.configure("TButton", background=SURFACE, foreground=TEXT,
                         padding=(px(12), px(6)), bordercolor=BORDER, borderwidth=1, relief="flat",
                         lightcolor=SURFACE, darkcolor=SURFACE, focusthickness=1, focuscolor=ACCENT)
@@ -302,12 +312,17 @@ class DesktopMonitor:
                   bordercolor=[("disabled", BORDER), ("focus", ACCENT_DARK)])
         style.configure("Quiet.TButton", background=QUIET, foreground=ACCENT_DARK,
                         borderwidth=0, lightcolor=QUIET, darkcolor=QUIET, bordercolor=QUIET)
-        style.configure("Nav.TButton", background=BACKGROUND, foreground=MUTED, borderwidth=0,
-                        lightcolor=BACKGROUND, darkcolor=BACKGROUND, bordercolor=BACKGROUND,
-                        font=(family, 10, "bold"), padding=(px(11), px(7)))
+        style.configure("Nav.TButton", background=SURFACE, foreground=MUTED, borderwidth=0,
+                        lightcolor=SURFACE, darkcolor=SURFACE, bordercolor=SURFACE,
+                        font=(family, 10, "bold"), padding=(px(10), px(7)))
         style.map("Nav.TButton", background=[("selected", ACTIVE), ("active", QUIET)],
-                  foreground=[("selected", ACCENT_DARK), ("active", TEXT)])
-        style.configure("Rail.Nav.TButton", anchor="w")
+                  foreground=[("selected", ACCENT_DARK), ("active", TEXT)],
+                  lightcolor=[("selected", ACTIVE), ("active", QUIET)],
+                  darkcolor=[("selected", ACTIVE), ("active", QUIET)])
+        style.configure("Rule.TCheckbutton", padding=(0, 0))
+        for tier, series in SERIES.items():
+            style.configure(f"Rule{tier}.TLabel", background=SURFACE, foreground=series["ink"],
+                            font=(family, 11, "bold"))
         style.configure("TCombobox", fieldbackground=SURFACE, foreground=TEXT,
                         background=SURFACE, lightcolor=SURFACE, darkcolor=SURFACE, arrowsize=px(12),
                         bordercolor=BORDER, arrowcolor=MUTED, padding=(px(7), px(5)))
@@ -322,6 +337,7 @@ class DesktopMonitor:
         style.configure("TEntry", fieldbackground=SURFACE, foreground=TEXT, bordercolor=BORDER,
                         lightcolor=SURFACE, darkcolor=SURFACE, padding=(px(7), px(5)))
         style.map("TEntry", bordercolor=[("focus", ACCENT)])
+        style.configure("Rule.TEntry", padding=(px(7), px(3)))
         style.layout("Pages.TNotebook", [])
         style.layout("Pages.TNotebook.Tab", [])
         style.configure("Pages.TNotebook", background=BACKGROUND, borderwidth=0, padding=0,
@@ -338,54 +354,73 @@ class DesktopMonitor:
         for scrollbar in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
             style.configure(scrollbar, background=BORDER, troughcolor=SURFACE, bordercolor=SURFACE,
                             arrowcolor=MUTED, arrowsize=px(10), relief="flat")
-            style.map(scrollbar, background=[("active", "#B2C1B4")])
+            style.map(scrollbar, background=[("active", "#AFBDD3")])
+
+    def _style_checkbox(self, style):
+        px = self._px
+        end = px(13)
+        images = []
+        check = ((3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4))
+        for border, fill, mark in (("#9AAAC1", SURFACE, ""), (ACCENT, ACCENT, SURFACE),
+                                   (BORDER, QUIET, ""), (BORDER, ACTIVE, MUTED)):
+            icon = tk.PhotoImage(master=self.window, width=px(19), height=px(15))
+            icon.put(border, to=(1, 1, end, end))
+            icon.put(fill, to=(2, 2, end - 1, end - 1))
+            if mark:
+                for x, y in check:
+                    icon.put(mark, to=(px(x), px(y), px(x + 1), px(y + 2)))
+            images.append(icon)
+        off, on, disabled_off, disabled_on = images
+        self.checkbox_images = images
+        style.element_create("AppCheckbox.indicator", "image", off,
+                             ("disabled", "selected", disabled_on), ("disabled", disabled_off), ("selected", on))
+        layout = style.layout("TCheckbutton")
+        children = layout[0][1]["children"]
+        children[0] = ("AppCheckbox.indicator", children[0][1])
+        style.layout("TCheckbutton", layout)
 
     def _px(self, value):
         return round(value * self.dpi_scale)
 
     def _build(self):
         px = self._px
-        outer = ttk.Frame(self.window, padding=(px(24), px(13), px(24), px(9)))
+        outer = ttk.Frame(self.window, padding=(px(16), px(12), px(16), px(8)))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(2, weight=1)
-        header = ttk.Frame(outer)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, px(10)))
-        header.columnconfigure(0, weight=1)
-        brand = ttk.Frame(header)
+        outer.rowconfigure(1, weight=1)
+        header_border = ttk.Frame(outer, style="CardBorder.TFrame", padding=1)
+        header_border.grid(row=0, column=0, sticky="ew")
+        header = ttk.Frame(header_border, style="Card.TFrame", padding=(px(13), px(7)))
+        header.pack(fill="x")
+        header.columnconfigure(1, weight=1)
+        brand = ttk.Frame(header, style="Card.TFrame")
         brand.grid(row=0, column=0, sticky="w")
-        mark = tk.Canvas(brand, width=px(30), height=px(30), background=BACKGROUND,
+        mark = tk.Canvas(brand, width=px(31), height=px(31), background=SURFACE,
                          highlightthickness=0, borderwidth=0, takefocus=False)
-        mark.pack(side="left", padx=(0, px(10)))
-        mark.create_oval(px(1), px(1), px(29), px(29), fill=ACTIVE, outline="")
-        mark.create_line(px(7), px(19), px(12), px(14), px(17), px(17), px(23), px(10),
-                         fill=ACCENT, width=px(2), capstyle="round", joinstyle="round")
-        ttk.Label(brand, text="价格监控", style="Title.TLabel").pack(side="left")
-        actions = ttk.Frame(header)
-        actions.grid(row=0, column=1, sticky="e")
-        ttk.Checkbutton(actions, text=f"{REFRESH_SECONDS // 60} 分钟自动刷新", variable=self.automatic,
-                        style="Header.TCheckbutton").pack(side="left", padx=(0, px(16)))
+        mark.pack(side="left", padx=(0, px(9)))
+        corners = (2, 7, 7, 2, 24, 2, 29, 7, 29, 24, 24, 29, 7, 29, 2, 24)
+        mark.create_polygon(*(px(value) for value in corners), fill=ACCENT)
+        mark.create_line(px(8), px(21), px(13), px(15), px(17), px(18), px(23), px(10),
+                         fill=SURFACE, width=max(2, px(2)), capstyle="round", joinstyle="round")
+        ttk.Label(brand, text="价格监控", style="Brand.TLabel").pack(side="left")
+        actions = ttk.Frame(header, style="Card.TFrame")
+        actions.grid(row=0, column=2, sticky="e")
+        self.auto_refresh_check = ttk.Checkbutton(
+            actions, text=f"{REFRESH_SECONDS // 60} 分钟自动刷新", variable=self.automatic,
+            style="Header.TCheckbutton")
+        self.auto_refresh_check.pack(side="left", padx=(0, px(12)))
         self.alert_rule_button = ttk.Button(actions, textvariable=self.alert_rule_text,
-                                            command=self._focus_alert_settings, style="Quiet.TButton", width=15)
+                                            command=self._focus_alert_settings, style="Quiet.TButton", width=13)
         self.alert_rule_button.pack(side="left", padx=(0, px(8)))
         self.refresh_button = ttk.Button(actions, text="立即刷新", command=self._start_refresh,
                                          style="Accent.TButton", width=9)
         self.refresh_button.pack(side="left")
 
-        def arrange_header(event):
-            narrow = event.width < brand.winfo_reqwidth() + actions.winfo_reqwidth() + px(46)
-            row = int(narrow)
-            if int(actions.grid_info()["row"]) != row:
-                actions.grid_configure(row=row, column=0 if narrow else 1, columnspan=2 if narrow else 1,
-                                       sticky="w" if narrow else "e", pady=(px(8), 0) if narrow else 0)
-
-        header.bind("<Configure>", arrange_header)
-        tk.Frame(outer, height=px(1), background=BORDER).grid(row=1, column=0, sticky="ew")
         body = ttk.Frame(outer)
-        body.grid(row=2, column=0, sticky="nsew", pady=(px(11), 0))
-        body.rowconfigure(1, weight=1)
+        body.grid(row=1, column=0, sticky="nsew", pady=(px(9), 0))
         tabs = ttk.Notebook(body, style="Pages.TNotebook", takefocus=False)
         self.tabs = tabs
+        tabs.pack(fill="both", expand=True)
         self.trend = TrendView(tabs, lambda tier, metric: self.api.trend(tier, metric),
                                self._px, self._open_url, self._show_trend_quotes)
         tabs.add(self.trend, text="趋势概览")
@@ -395,13 +430,25 @@ class DesktopMonitor:
         self._build_alerts(tabs)
         self._build_shops(tabs)
         self._build_status(tabs)
-        self._build_navigation(body)
+        nav = self._build_navigation(header)
         tabs.bind("<<NotebookTabChanged>>", self._tab_changed)
-        footer = ttk.Frame(outer, padding=(0, px(6), 0, 0))
-        footer.grid(row=3, column=0, sticky="ew")
-        tk.Frame(footer, height=px(1), background=BORDER).pack(fill="x", pady=(0, px(7)))
-        footer_line = ttk.Frame(footer)
-        footer_line.pack(fill="x")
+
+        def arrange_header(event):
+            # Compact windows keep all navigation visible beneath the refresh controls.
+            fitted = event.width - px(26)
+            actions_width = actions.winfo_reqwidth()
+            sides = brand.winfo_reqwidth() + actions_width
+            inline = fitted >= sides + nav.winfo_reqwidth() + px(50)
+            arrangement = (0, 1, 1) if inline else (1, 0, 3)
+            row, column, span = arrangement
+            nav.grid(row=row, column=column, columnspan=span, sticky="ew",
+                     padx=px(22) if inline else 0, pady=0 if inline else (px(6), 0))
+            self.auto_refresh_check.configure(text="自动刷新" if fitted < px(565)
+                                             else f"{REFRESH_SECONDS // 60} 分钟自动刷新")
+
+        header.bind("<Configure>", arrange_header)
+        footer_line = ttk.Frame(outer, padding=(px(5), px(6), px(5), 0))
+        footer_line.grid(row=2, column=0, sticky="ew", pady=(px(5), 0))
         dot_size = px(7)
         self.activity = tk.Canvas(footer_line, width=dot_size, height=dot_size, background=BACKGROUND,
                                   highlightthickness=0, borderwidth=0, takefocus=False)
@@ -414,50 +461,27 @@ class DesktopMonitor:
         footer_line.bind("<Configure>", lambda event: progress.configure(
             wraplength=max(px(160), event.width - schedule.winfo_reqwidth() - px(40))))
 
-    def _build_navigation(self, body):
+    def _build_navigation(self, header):
         px = self._px
-        nav = ttk.Frame(body)
-        divider = tk.Frame(body, width=px(1), height=px(1), background=BORDER)
-        for page in self.tabs.tabs():
-            item = ttk.Frame(nav)
-            indicator = tk.Frame(item, background=BACKGROUND, width=px(3), height=px(2))
+        nav = ttk.Frame(header, style="Card.TFrame")
+        for index, page in enumerate(self.tabs.tabs()):
+            item = ttk.Frame(nav, style="Card.TFrame")
+            item.grid(row=0, column=index, sticky="ew", padx=px(1))
+            nav.columnconfigure(index, weight=1, uniform="section")
+            indicator = tk.Frame(item, background=SURFACE, height=px(2))
             button = ttk.Button(item, text=self.tabs.tab(page, "text"), style="Nav.TButton",
                                 command=lambda target=page: self.tabs.select(target))
+            button.pack(fill="x")
+            indicator.pack(fill="x", padx=px(12))
             self.navigation[page] = (item, button, indicator)
-
-        def arrange(event=None):
-            rail = event is not None and event.width >= px(1030)
-            if self.rail_navigation == rail:
-                return
-            self.rail_navigation = rail
-            body.columnconfigure(0, weight=0 if rail else 1)
-            body.columnconfigure(2, weight=1 if rail else 0)
-            self.tabs.grid(row=0 if rail else 1, column=2 if rail else 0,
-                           rowspan=2 if rail else 1, sticky="nsew")
-            if rail:
-                divider.grid(row=0, column=1, rowspan=2, sticky="ns", padx=(0, px(11)))
-            else:
-                divider.grid_remove()
-            nav.grid(row=0, column=0, rowspan=2 if rail else 1, sticky="new",
-                     padx=(0, px(16) if rail else 0), pady=(px(3) if rail else 0, px(6)))
-            for index, (item, button, indicator) in enumerate(self.navigation.values()):
-                nav.columnconfigure(index, weight=0 if rail else 1,
-                                    uniform="" if rail else "section")
-                item.grid(row=index if rail else 0, column=0 if rail else index,
-                          sticky="ew", pady=(0, px(3) if rail else 0))
-                item.columnconfigure(0, weight=0 if rail else 1)
-                item.columnconfigure(1, weight=1 if rail else 0)
-                indicator.grid(row=0 if rail else 1, column=0, sticky="ns" if rail else "ew")
-                button.grid(row=0, column=int(rail), sticky="ew")
-                button.configure(width=12 if rail else -1, style="Rail.Nav.TButton" if rail else "Nav.TButton")
-
-        arrange()
-        body.bind("<Configure>", arrange)
+        nav.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(px(6), 0))
+        self._select_navigation(self.tabs.select())
+        return nav
 
     def _select_navigation(self, page):
         for target, (_, button, indicator) in self.navigation.items():
             button.state(["selected" if target == page else "!selected"])
-            indicator.configure(background=ACCENT if target == page else BACKGROUND)
+            indicator.configure(background=ACCENT if target == page else SURFACE)
 
     def _table(self, container, columns):
         panel = ttk.Frame(container, style="CardBorder.TFrame", padding=1)
@@ -493,21 +517,23 @@ class DesktopMonitor:
         page = ttk.Frame(tabs, padding=(px(2), px(2), px(2), 0))
         self.quote_page = page
         tabs.add(page, text="本轮报价")
-        filters = ttk.Frame(page)
-        filters.pack(fill="x", pady=(0, px(10)))
+        filter_border = ttk.Frame(page, style="CardBorder.TFrame", padding=1)
+        filter_border.pack(fill="x", pady=(0, px(9)))
+        filters = ttk.Frame(filter_border, style="Card.TFrame", padding=(px(9), px(8)))
+        filters.pack(fill="x")
         filters.columnconfigure(2, weight=1)
-        basic = ttk.Frame(filters)
+        basic = ttk.Frame(filters, style="Card.TFrame")
         basic.grid(row=0, column=0, sticky="w")
         self._filter(basic, self.tier, (ALL_TIERS, *TIER_VALUES), 8, 0)
         self._filter(basic, self.source, ("全部来源", "PriceAI", "店铺"), 8, 1)
         self._filter(basic, self.stock, ("全部库存", "有货", "缺货", "库存未知"), 8, 2)
-        advanced = ttk.Frame(filters)
+        advanced = ttk.Frame(filters, style="Card.TFrame")
         advanced.grid(row=0, column=1, sticky="w")
         self._filter(advanced, self.remaining, (REMAINING_ALL, *REMAINING_FILTERS), 12, 0)
         self._filter(advanced, self.trend_filter, (TREND_ALL, *TREND_FILTERS), 12, 1)
-        search_group = ttk.Frame(filters)
+        search_group = ttk.Frame(filters, style="Card.TFrame")
         search_group.grid(row=0, column=2, sticky="ew")
-        ttk.Label(search_group, text="搜索", style="Muted.TLabel").pack(side="left", padx=(0, px(7)))
+        ttk.Label(search_group, text="搜索", style="CardMuted.TLabel").pack(side="left", padx=(0, px(7)))
         ttk.Entry(search_group, textvariable=self.search, width=10).pack(side="left", fill="x", expand=True)
         layout = "single"
 
@@ -652,58 +678,54 @@ class DesktopMonitor:
         page = ttk.Frame(tabs, padding=(px(2), px(2), px(2), 0))
         self.alert_page = page
         tabs.add(page, text="到价提醒")
-        channels = ttk.Frame(page)
-        channels.pack(fill="x", pady=(0, px(12)))
-        channels.columnconfigure(0, weight=1)
-        border = ttk.Frame(channels, style="CardBorder.TFrame", padding=1)
-        border.grid(row=0, column=0, sticky="nsew")
-        settings = ttk.Frame(border, style="Card.TFrame", padding=(px(13), px(9)))
-        settings.pack(fill="both", expand=True)
-        ttk.Label(settings, text="到价规则", style="Section.TLabel").pack(anchor="w")
-        controls = ttk.Frame(settings, style="Card.TFrame")
-        controls.pack(fill="x", pady=(px(7), px(6)))
-        ttk.Label(controls, text="目标总价 ¥", style="Card.TLabel").pack(side="left", padx=(0, px(6)))
-        self.alert_threshold_entry = ttk.Entry(controls, textvariable=self.alert_threshold,
-                                               width=10, justify="right")
-        self.alert_threshold_entry.pack(side="left", padx=(0, px(9)))
-        self.alert_threshold_entry.bind("<Return>", self._save_alert_preferences)
-        self.alert_inclusive_check = ttk.Checkbutton(controls, text="含等于目标价", variable=self.alert_inclusive)
-        self.alert_inclusive_check.pack(side="left")
-        actions = ttk.Frame(settings, style="Card.TFrame")
-        actions.pack(fill="x")
-        self.alert_enable_check = ttk.Checkbutton(actions, text="启用到价提醒", variable=self.alert_enabled)
-        self.alert_enable_check.pack(side="left", padx=(0, px(9)))
+        actions = ttk.Frame(page)
+        actions.pack(fill="x", pady=(0, px(8)))
+        actions.columnconfigure(1, weight=1)
+        ttk.Label(actions, text="到价规则", style="PageHeading.TLabel").grid(row=0, column=0, sticky="w")
+        self.alert_settings_note = ttk.Label(actions, textvariable=self.alert_settings_status,
+                                             style="Muted.TLabel", width=1)
+        self.alert_settings_note.grid(row=0, column=1, sticky="ew", padx=px(11))
+        self.alert_settings_note.bind("<Configure>", lambda event: self.alert_settings_note.configure(
+            wraplength=event.width))
         self.save_alert_preferences = ttk.Button(actions, text="保存规则", command=self._save_alert_preferences,
-                                                 style="Accent.TButton")
-        self.save_alert_preferences.pack(side="right")
-        self.alert_settings_note = ttk.Label(settings, textvariable=self.alert_settings_status,
-                                             style="CardMuted.TLabel")
-        self.alert_settings_note.pack(anchor="w", pady=(px(6), 0))
-        settings.bind("<Configure>", lambda event: self.alert_settings_note.configure(
-            wraplength=max(px(160), event.width - px(26))))
-        self.email_settings = EmailSettingsPanel(channels, self.api, px, dialog_parent=self.window)
-        self.email_settings.grid(row=1, column=0, sticky="nsew", pady=(px(7), 0))
+                                                 style="Accent.TButton", state="disabled")
+        self.save_alert_preferences.grid(row=0, column=2, sticky="e")
+        cards = ttk.Frame(page)
+        cards.pack(fill="x", pady=(0, px(7)))
+        rules = [self._build_alert_rule(cards, name, tier) for name, tier in TIER_VALUES.items()]
+        columns = 0
 
-        def arrange_channels(event):
-            rule_width = max(controls.winfo_reqwidth(), actions.winfo_reqwidth()) + px(28)
-            email_width = self.email_settings.settings_button.winfo_reqwidth() + px(158)
-            side_by_side = event.width >= rule_width + email_width + px(9)
-            channels.columnconfigure(0, minsize=rule_width if side_by_side else 0)
-            channels.columnconfigure(1, weight=int(side_by_side), minsize=email_width if side_by_side else 0)
-            self.email_settings.grid_configure(row=0 if side_by_side else 1, column=int(side_by_side),
-                                                padx=(px(9), 0) if side_by_side else 0,
-                                                pady=0 if side_by_side else (px(7), 0))
+        def arrange_rules(event=None):
+            nonlocal columns
+            width = event.width if event else 0
+            minimum = max(card.winfo_reqwidth() for card in rules)
+            target = 4 if width >= 4 * minimum + px(24) else 2
+            if columns == target:
+                return
+            columns = target
+            for index in range(4):
+                cards.columnconfigure(index, weight=int(index < columns),
+                                      uniform="rule" if index < columns else "")
+            for index, card in enumerate(rules):
+                row, column = divmod(index, columns)
+                card.grid(row=row, column=column, sticky="nsew",
+                          padx=(0, px(8)) if column < columns - 1 else 0,
+                          pady=(px(7), 0) if row else 0)
 
-        channels.bind("<Configure>", arrange_channels)
+        arrange_rules()
+        cards.bind("<Configure>", arrange_rules)
         toolbar = ttk.Frame(page)
         toolbar.pack(fill="x", pady=(0, px(7)))
-        ttk.Label(toolbar, text="提醒记录", font=("TkDefaultFont", 10, "bold")).pack(
+        ttk.Label(toolbar, text="提醒记录", style="PageHeading.TLabel").pack(
             side="left", padx=(0, px(10)))
         select = ttk.Combobox(toolbar, textvariable=self.alert_tier,
-                              values=("头车", "二车", "三车", ALL_TIERS), width=8, state="readonly")
+                              values=(ALL_TIERS, *TIER_VALUES), width=8, state="readonly")
         select.pack(side="left", padx=(0, self._px(8)))
         select.bind("<<ComboboxSelected>>", lambda _: self._reload_alerts())
-        ttk.Label(toolbar, textvariable=self.alert_summary, style="Muted.TLabel").pack(side="right")
+        ttk.Label(toolbar, textvariable=self.alert_summary, style="Muted.TLabel").pack(side="left")
+        self.email_settings = EmailSettingsPanel(toolbar, self.api, px, dialog_parent=self.window)
+        self.email_settings.pack(side="right", padx=(px(8), 0))
+        toolbar.bind("<Configure>", lambda event: self.email_settings.set_compact(event.width < px(850)))
         footer = ttk.Frame(page)
         footer.pack(side="bottom", fill="x", pady=(self._px(8), 0))
         self.open_alert = ttk.Button(footer, text="打开商品", command=lambda: self._open_row(
@@ -713,65 +735,105 @@ class DesktopMonitor:
         detail.pack(side="left", fill="x", expand=True)
         page.bind("<Configure>", lambda event: detail.configure(wraplength=max(180, event.width - self._px(135))))
         self.alert_table = self._table(page, ALERT_COLUMNS)
+        self.alert_table.configure(style="Compact.Treeview")
         self.alert_table.bind("<<TreeviewSelect>>", self._alert_selection)
         self.alert_table.bind("<Double-Button-1>", lambda event: self._open_row(event, self.alert_table, self.alert_rows))
         self.alert_table.bind("<Return>", lambda event: self._open_row(event, self.alert_table, self.alert_rows))
         self._alert_selection()
 
+    def _build_alert_rule(self, parent, name, tier):
+        px = self._px
+        values = self.alert_rule_vars[tier]
+        border = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
+        card = ttk.Frame(border, style="Card.TFrame", padding=(px(11), px(5)))
+        card.pack(fill="both", expand=True)
+        card.columnconfigure(1, weight=1)
+        glyph = SERIES[tier]["glyph"]
+        ttk.Label(card, text=f"{glyph}  {name}", style=f"Rule{tier}.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(4)))
+        enable = ttk.Checkbutton(card, text="启用", variable=values["enabled"], style="Rule.TCheckbutton")
+        enable.grid(row=0, column=2, sticky="e", pady=(0, px(4)))
+        ttk.Label(card, text="总价 ¥", style="CardMuted.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, px(6)))
+        entry = ttk.Entry(card, textvariable=values["threshold"], width=8, justify="right", style="Rule.TEntry")
+        entry.grid(row=1, column=1, sticky="ew")
+        entry.bind("<Return>", self._save_alert_preferences)
+        inclusive = ttk.Checkbutton(card, text="含等于", variable=values["inclusive"], style="Rule.TCheckbutton")
+        inclusive.grid(row=1, column=2, sticky="e", padx=(px(8), 0))
+        self.alert_rule_entries[tier] = entry
+        self.alert_rule_widgets.extend((enable, entry, inclusive))
+        for value in values.values():
+            value.trace_add("write", self._alert_rule_edited)
+        return border
+
     def _focus_alert_settings(self):
         self.tabs.select(self.alert_page)
-        self.alert_threshold_entry.focus_set()
-        self.alert_threshold_entry.selection_range(0, tk.END)
+        entry = self.alert_rule_entries[TIER_VALUES.get(self.alert_tier.get(), 1)]
+        entry.focus_set()
+        entry.selection_range(0, tk.END)
 
     def _load_alert_preferences(self):
         try:
-            preferences = self.api.alert_preferences()
+            preferences = self.api.alert_preferences_by_tier()
         except Exception as exc:
             self._alert_settings_message(f"读取提醒设置失败 · {exc}", error=True)
         else:
             self._display_alert_preferences(preferences)
+            self._alert_settings_message("确认有货且达到目标总价时提醒")
 
     def _display_alert_preferences(self, preferences):
-        enabled = preferences["enabled"]
-        inclusive = preferences["inclusive"]
-        price = preferences["threshold"]
-        self.alert_enabled.set(enabled)
-        self.alert_inclusive.set(inclusive)
-        self.alert_threshold.set(price)
-        if not enabled:
-            text = "提醒已暂停"
-        elif len(price) > 7:
-            text = "提醒已开启"
-        else:
-            operator = "≤" if inclusive else "<"
-            text = f"提醒 {operator} ¥{price}"
-        self.alert_rule_text.set(text)
-        self.trend.set_alert_target(price if enabled else None)
+        self.setting_alert_rules = True
+        try:
+            for tier, values in preferences.items():
+                for field, value in values.items():
+                    self.alert_rule_vars[tier][field].set(value)
+        finally:
+            self.setting_alert_rules = False
+        self.alert_saved_rules = preferences
+        enabled = {tier: rule["threshold"] for tier, rule in preferences.items() if rule["enabled"]}
+        self.alert_rule_text.set(f"{len(enabled)} 类提醒开启" if enabled else "提醒已暂停")
+        self.trend.set_alert_targets(enabled)
+        self.save_alert_preferences.configure(state="disabled")
 
     def _alert_settings_message(self, text, *, error=False):
         self.alert_settings_status.set(text)
-        self.alert_settings_note.configure(style="CardError.TLabel" if error else "CardMuted.TLabel")
+        self.alert_settings_note.configure(style="InlineError.TLabel" if error else "Muted.TLabel")
+
+    def _draft_alert_rules(self):
+        return {
+            tier: {field: value.get() for field, value in values.items()}
+            for tier, values in self.alert_rule_vars.items()
+        }
+
+    def _alert_rule_edited(self, *_):
+        if self.setting_alert_rules or self.alert_settings_busy:
+            return
+        modified = self._draft_alert_rules() != self.alert_saved_rules
+        self.save_alert_preferences.configure(state="normal" if modified else "disabled")
+        self._alert_settings_message("修改未保存" if modified else "确认有货且达到目标总价时提醒")
 
     def _save_alert_preferences(self, _=None):
         if self.alert_settings_busy:
             return
-        threshold, inclusive, enabled = self.alert_threshold.get(), self.alert_inclusive.get(), self.alert_enabled.get()
+        changes = {tier: values for tier, values in self._draft_alert_rules().items()
+                   if values != self.alert_saved_rules.get(tier)}
+        if not changes:
+            return
         self.alert_settings_busy = True
         self._set_alert_input_state("disabled")
-        self._alert_settings_message("正在保存通知设置…")
-        Thread(target=self._save_alert_preferences_worker, args=(threshold, inclusive, enabled), daemon=True).start()
+        self._alert_settings_message("正在保存规则…")
+        Thread(target=self._save_alert_preferences_worker, args=(changes,), daemon=True).start()
 
-    def _save_alert_preferences_worker(self, threshold, inclusive, enabled):
+    def _save_alert_preferences_worker(self, rules):
         try:
-            preferences = self.api.set_alert_preferences(threshold, inclusive=inclusive, enabled=enabled)
+            preferences = self.api.set_alert_preferences_by_tier(rules)
         except Exception as exc:
             self.events.put(("alert_settings_error", str(exc)))
         else:
             self.events.put(("alert_settings_saved", preferences))
 
     def _set_alert_input_state(self, state):
-        for widget in (self.alert_enable_check, self.alert_inclusive_check, self.alert_threshold_entry,
-                       self.save_alert_preferences):
+        for widget in (*self.alert_rule_widgets, self.save_alert_preferences):
             widget.configure(state=state)
 
     def _finish_alert_preferences(self, kind, result):
@@ -781,7 +843,7 @@ class DesktopMonitor:
             self._alert_settings_message(f"保存失败 · {result}", error=True)
             return
         self._display_alert_preferences(result)
-        self._alert_settings_message("已保存 · 下一轮采样生效" if result["enabled"] else "已保存 · 到价提醒已暂停")
+        self._alert_settings_message("已保存 · 下一轮采样生效")
         self._reload_alerts()
 
     @staticmethod
@@ -834,17 +896,22 @@ class DesktopMonitor:
             if term and term not in f"{row.get('title', '')} {row.get('shop', '')}".casefold():
                 continue
             rows.append(row)
-        if self.sort_column in ("total_price", "hourly_price"):
-            priced = []
-            without_price = []
+        if self.sort_column in ("total_price", "hourly_price", "product_updated_at", "observed_change_at"):
+            present = []
+            missing = []
             for row in rows:
-                key = _price_key(row, self.sort_column)
-                if key is None:
-                    without_price.append(row)
+                if self.sort_column == "product_updated_at":
+                    key = beijing_time(row.get("product_updated_at"))
+                elif self.sort_column == "observed_change_at":
+                    key = row.get("observed_change_at") or None
                 else:
-                    priced.append((key, row))
-            priced.sort(key=lambda entry: entry[0], reverse=self.sort_descending)
-            rows = [row for _, row in priced] + without_price
+                    key = _price_key(row, self.sort_column)
+                if key is None:
+                    missing.append(row)
+                else:
+                    present.append((key, row))
+            present.sort(key=lambda entry: entry[0], reverse=self.sort_descending)
+            rows = [row for _, row in present] + missing
         elif self.sort_column == "stock":
             stock_order = {True: 0, False: 1, None: 2}
             rows.sort(key=lambda row: stock_order[row.get("stock")], reverse=self.sort_descending)
@@ -871,13 +938,15 @@ class DesktopMonitor:
             TIER_NAMES.get(str(row.get("tier")), "—"),
             row.get("shop") or "—", row.get("title") or "—",
             _price_label(row, "total_price"), _price_label(row, "hourly_price"),
-            _stock_badge(row.get("stock")), row.get("source") or "—", _trend_label(row),
+            _stock_badge(row.get("stock")), row.get("source") or "—", product_update_label(row),
+            row.get("observed_change_at") or "—", _trend_label(row),
             row.get("status") or "—", row.get("change") or "—",
             row.get("checked_at") or "—", _source_time(row) or "—",
         )
 
     def _sort(self, column):
-        self.sort_descending = column == self.sort_column and not self.sort_descending
+        self.sort_descending = (not self.sort_descending if column == self.sort_column
+                                else column in ("product_updated_at", "observed_change_at"))
         self.sort_column = column
         self._update_sort_headings()
         self._render_quotes()
@@ -1043,13 +1112,22 @@ class DesktopMonitor:
         if len(title) > 160:
             title = title[:159] + "…"
         self.quote_selected_title.set(title)
+        updated = [f"商品更新时间（北京） {product_update_label(row)}",
+                   f"本机记录变动 {row.get('observed_change_at') or '未记录'}"]
+        if listed := beijing_time(row.get("listed_at")):
+            updated.append(f"上架 {listed:%Y-%m-%d %H:%M:%S}")
         total = _trend_detail(row, "总价", "trend_total", "trend_reason")
         hourly = _trend_detail(row, "小时价", "trend_hourly", "trend_hourly_reason")
         remaining = _price_number(row, "remaining_hours")
         if remaining is not None and remaining > 0:
             hours, minutes = divmod(round(remaining * 60), 60)
-            total = f"剩余 {hours} 小时 {minutes:02d} 分 · {total}" if hours else f"剩余 {minutes} 分钟 · {total}"
-        self.quote_trend_detail.set(f"{total}\n{hourly}")
+            days, hours = divmod(hours, 24)
+            if days:
+                duration = f"{days} 天 {hours} 小时 {minutes:02d} 分"
+            else:
+                duration = f"{hours} 小时 {minutes:02d} 分" if hours else f"{minutes} 分钟"
+            total = f"剩余 {duration} · {total}"
+        self.quote_trend_detail.set("    ".join(updated) + f"\n{total}\n{hourly}")
 
     def _shop_selection(self, _=None):
         row = self._selected(self.shop_table, self.shop_rows)
@@ -1104,8 +1182,9 @@ class DesktopMonitor:
         dialog.title("价格历史")
         dialog.configure(background=BACKGROUND)
         dialog.transient(self.window)
-        dialog.minsize(self._px(645), self._px(280))
-        dialog.geometry(f"{self._px(690)}x{self._px(430)}")
+        screen_width = dialog.winfo_screenwidth()
+        dialog.minsize(min(self._px(645), round(screen_width * .93)), self._px(280))
+        dialog.geometry(f"{min(self._px(820), round(screen_width * .93))}x{self._px(430)}")
         area = ttk.Frame(dialog, padding=self._px(15))
         area.pack(fill="both", expand=True)
         ttk.Label(area, text=row.get("title") or "商品", wraplength=self._px(610),
@@ -1119,6 +1198,8 @@ class DesktopMonitor:
             tags = ("alternate",) if index % 2 else ()
             tags += ("available",) if sample.get("stock") is True else ("unconfirmed",)
             history.insert("", "end", tags=tags, values=(sample.get("checked_at") or "—",
+                           product_update_label(sample, "未记录"),
+                           sample.get("observed_change_at") or "—",
                            _history_total(sample), _price_label(sample, "hourly_price"),
                            _stock_badge(sample.get("stock"))))
         dialog.bind("<Escape>", lambda _: dialog.destroy())

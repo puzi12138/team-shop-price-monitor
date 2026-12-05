@@ -365,6 +365,43 @@ class MonitorFeatureAcceptance(unittest.TestCase):
                 monitor.set_alert_preferences(threshold)
         self.assertEqual(monitor.alert_preferences(), preferences)
 
+    def test_category_rules_persist_and_only_rearm_the_changed_category(self):
+        monitor = self.fixture.build()
+        initial = {
+            1: {"threshold": "15.00", "inclusive": False, "enabled": True},
+            2: {"threshold": "15.00", "inclusive": True, "enabled": True},
+            3: {"threshold": "16.00", "inclusive": False, "enabled": False},
+            4: {"threshold": "21.00", "inclusive": False, "enabled": True},
+        }
+        self.assertEqual(monitor.set_alert_preferences_by_tier(initial), initial)
+        self.fixture.store_rows = [
+            item("G6401", 15, tier=1),
+            item("G6402", 15, tier=2),
+            item("G6403", 14, tier=3),
+            item("G6404", 20, title="ChatGPT Plus 购买后可用1天"),
+            item("G6405", 2, title="ChatGPT Plus 购买后可用1天", stock=False),
+        ]
+        self.fixture.refresh(monitor, 0)
+        self.assertCountEqual([alert["tier"] for alert in self.fixture.notifications], [2, 4])
+        self.check_points(monitor, 3, "total", [(0, 14, "G6403")])
+        self.check_points(monitor, 4, "total", [(0, 20, "G6404")])
+        _, quotes = monitor.latest_round()
+        self.assertEqual({row["tier"] for row in quotes}, {1, 2, 3, 4})
+        self.assertCountEqual([row["url"] for row in monitor.saved_history(tier=4)],
+                              [PRODUCTS + "G6404", PRODUCTS + "G6405"])
+
+        head_rule = dict(initial[1], inclusive=True)
+        expected = initial | {1: head_rule}
+        invalid = {1: head_rule, 3: dict(initial[3], threshold="NaN")}
+        with self.assertRaises(ValueError):
+            monitor.set_alert_preferences_by_tier(invalid)
+        self.assertEqual(monitor.alert_preferences_by_tier(), initial)
+        self.assertEqual(monitor.set_alert_preferences_by_tier({1: head_rule}), expected)
+        monitor = self.fixture.build()
+        self.assertEqual(monitor.alert_preferences_by_tier(), expected)
+        self.fixture.refresh(monitor, 5)
+        self.assertEqual([alert["tier"] for alert in self.fixture.notifications[2:]], [1])
+
     def test_upgrade_preserves_notification_deduplication(self):
         with closing(sqlite3.connect(self.path / "monitor.sqlite3")) as db, db:
             db.execute("""CREATE TABLE market_alert_state(

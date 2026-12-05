@@ -16,6 +16,8 @@ import ssl
 import sys
 import time
 
+from catalog_rules import TIER_LABELS
+
 
 BEIJING = timezone(timedelta(hours=8))
 DEFAULT_HOST = "smtp.qq.com"
@@ -24,7 +26,6 @@ DEFAULT_SECURITY = "ssl"
 MAX_ATTEMPTS = 3
 SMTP_TIMEOUT = 12
 ABANDONED_AFTER = 120
-TIERS = {1: "头车", 2: "二车", 3: "三车"}
 SERVER_FIELDS = ("sender", "host", "port", "security")
 CONFIG_FIELDS = ("recipient", *SERVER_FIELDS, "enabled", "secret")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -174,7 +175,7 @@ def queue_alert(db, alert_id, revision, key):
     db.execute("INSERT OR IGNORE INTO email_alerted(product_key) VALUES(?)", (key,))
 
 
-def cancel_pending(db, reason, product_key=None, *, other_price=None):
+def cancel_pending(db, reason, product_key=None, *, other_price=None, tier=None):
     clauses = ["state='pending'"]
     values = [reason]
     if product_key is not None:
@@ -183,13 +184,16 @@ def cancel_pending(db, reason, product_key=None, *, other_price=None):
         values.append(product_key)
         if other_price is not None:
             values.append(other_price)
+    if tier is not None:
+        clauses.append("alert_id IN (SELECT id FROM market_alerts WHERE tier=?)")
+        values.append(tier)
     where = " AND ".join(clauses)
     db.execute(f"UPDATE email_delivery SET state='closed',error=? WHERE {where}", values)
 
 
-def filter_pending(db, qualifies):
+def filter_pending(db, tier, qualifies):
     pending = db.execute("""SELECT e.alert_id,a.price FROM email_delivery e
-        JOIN market_alerts a ON a.id=e.alert_id WHERE e.state='pending'""").fetchall()
+        JOIN market_alerts a ON a.id=e.alert_id WHERE e.state='pending' AND a.tier=?""", (tier,)).fetchall()
     db.executemany("UPDATE email_delivery SET state='closed',error='现价未满足提醒规则' WHERE alert_id=?",
                    ((record["alert_id"],) for record in pending if not qualifies(record["price"])))
 
@@ -240,7 +244,7 @@ def _can_send(connect, claim, config, now_fn):
             rules.threshold,rules.inclusive,rules.enabled AS rule_enabled
             FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id
             JOIN market_round r ON r.id=1 JOIN email_preferences p ON p.id=1
-            JOIN market_alert_preferences rules ON rules.id=1
+            JOIN market_alert_rules rules ON rules.tier=a.tier
             WHERE e.alert_id=? AND e.state='sending' AND e.attempted_round=?""",
             (claim["id"], claim["confirmed_round"])).fetchone()
     if current is None:
@@ -353,7 +357,7 @@ def deliver_pending(connect, now_fn, stopped=lambda: False):
     """Drain confirmed alerts without holding a database lock during SMTP."""
     while not stopped() and (item := _claim(connect, now_fn)) is not None:
         alert, config = item
-        tier = TIERS[alert["tier"]]
+        tier = TIER_LABELS[alert["tier"]]
         subject = f"{tier}到价提醒 · ¥{alert['price']}"
         body = "\n".join((f"{tier} · {alert['title']}", f"起购总价 ¥{alert['price']}",
                           f"{alert['shop']} · {alert['source']}", alert["reason"], alert["url"]))

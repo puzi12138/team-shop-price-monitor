@@ -15,25 +15,23 @@ def _configured(preferences):
 
 class EmailSettingsPanel(ttk.Frame):
     def __init__(self, parent, api, px, *, dialog_parent=None):
-        super().__init__(parent, style="CardBorder.TFrame", padding=1)
+        super().__init__(parent)
         self.api = api
         self.px = px
         self.dialog_parent = dialog_parent or self.winfo_toplevel()
         self.dialog = None
         self.summary = tk.StringVar(self, value="正在读取邮件设置…")
 
-        card = ttk.Frame(self, style="Card.TFrame", padding=(px(13), px(9)))
-        card.pack(fill="both", expand=True)
-        card.columnconfigure(0, weight=1)
-        ttk.Label(card, text="到价邮件", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w")
-        status = ttk.Label(card, textvariable=self.summary, style="CardMuted.TLabel",
-                           wraplength=px(180), justify="left")
-        status.grid(row=1, column=0, sticky="w", pady=(px(3), 0))
-        self.settings_button = ttk.Button(card, text="邮件设置", command=self.show_settings)
-        self.settings_button.grid(row=0, column=1, rowspan=2, sticky="e", padx=(px(12), 0))
-        card.bind("<Configure>", lambda event: status.configure(
-            wraplength=max(px(120), event.width - self.settings_button.winfo_reqwidth() - px(38))))
+        self.status = ttk.Label(self, textvariable=self.summary, style="Muted.TLabel", anchor="e", width=41)
+        self.status.grid(row=0, column=0, sticky="e")
+        self.settings_button = ttk.Button(self, text="邮件设置", command=self.show_settings)
+        self.settings_button.grid(row=0, column=1, sticky="e", padx=(px(9), 0))
+
+    def set_compact(self, compact):
+        if compact:
+            self.status.grid_remove()
+        else:
+            self.status.grid()
 
     def reload(self):
         try:
@@ -124,7 +122,7 @@ class EmailSettingsDialog(tk.Toplevel):
         header = ttk.Frame(content)
         header.pack(fill="x", pady=(0, px(12)))
         ttk.Label(header, text="到价邮件", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, text="确认商品有货并达到目标价后，发送包含报价和链接的邮件。",
+        ttk.Label(header, text="已启用的类别达到各自目标价并确认有货后，发送包含报价和链接的邮件。",
                   style="Muted.TLabel", wraplength=wrap, justify="left").pack(anchor="w", pady=(px(3), 0))
 
         border = ttk.Frame(content, style="CardBorder.TFrame", padding=1)

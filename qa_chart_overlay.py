@@ -1,4 +1,4 @@
-"""Exercise the three-car dashboard on the platform Tk runtime."""
+"""Exercise the four-curve dashboard on the platform Tk runtime."""
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -54,9 +54,11 @@ class TrendDashboardTests(unittest.TestCase):
                 quote(2, 6, 14), quote(2, 8, 13),
             ],
             (3, "total"): [quote(3, 0, 14.3), quote(3, 2, 15), quote(3, 4, 16), quote(3, 6, 17)],
+            (4, "total"): [],
             (1, "hourly"): [quote(1, 2, 3.2)],
             (2, "hourly"): [quote(2, 2, 3.5)],
             (3, "hourly"): [],
+            (4, "hourly"): [],
         }
         self.clock = patch.object(chart, "datetime", DecemberClock)
         self.clock.start()
@@ -169,29 +171,62 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertEqual(self.view.summary[3][1].get(), "趋势记录读取失败")
         self.assertTrue(self.canvas.find_withtag("point-2"))
 
-    def test_saved_target_guide_keeps_total_price_scale(self):
+    def test_saved_target_guides_group_equal_values_and_keep_total_price_scale(self):
         limits = self.view.price_range
-        self.view.set_alert_target("14.50")
-        line, = self.canvas.find_withtag("alert-target")
-        label, = self.canvas.find_withtag("alert-target-label")
-        self.assertEqual(self.canvas.itemcget(label, "text"), "目标 ¥14.50")
-        self.assertTrue(self.canvas.itemcget(line, "dash"))
-        self.assertAlmostEqual(self.canvas.coords(line)[1], self.view._y(14.50))
+        self.view.set_alert_targets({1: "14.50", 2: "14.50", 3: "14.51", 4: "100.00"})
+        top, bottom = self.canvas.find_withtag("alert-target")
+        top_label, bottom_label = self.canvas.find_withtag("alert-target-label")
+        self.assertEqual(self.canvas.itemcget(bottom_label, "text"), "头车·二车  ¥14.50")
+        self.assertEqual(self.canvas.itemcget(top_label, "text"), "三车  ¥14.51")
+        self.assertTrue(self.canvas.itemcget(bottom, "dash"))
+        self.assertAlmostEqual(self.canvas.coords(bottom)[1], self.view._y(14.50))
+        self.assertAlmostEqual(self.canvas.coords(top)[1], self.view._y(14.51))
+        self.assertLessEqual(self.canvas.bbox(top_label)[3], self.canvas.bbox(bottom_label)[1])
         self.assertEqual(self.view.price_range, limits)
-        self.view.set_alert_target(limits[1])
+        self.view.set_alert_targets({2: limits[1], 4: None})
         self.assertTrue(self.canvas.find_withtag("alert-target"))
-        self.view.set_alert_target("100.00")
+        self.view.set_alert_targets({4: "100.00"})
         self.assertFalse(self.canvas.find_withtag("alert-target"))
         self.assertEqual(self.view.price_range, limits)
 
         self.view.metric_buttons[chart.HOURLY_LABEL].invoke()
-        self.view.set_alert_target("3.30")
+        self.view.set_alert_targets({1: "3.30"})
         self.assertFalse(self.canvas.find_withtag("alert-target"))
         self.view.metric_buttons[chart.TOTAL_LABEL].invoke()
-        self.view.set_alert_target("14.50")
+        self.view.set_alert_targets({2: "14.50"})
         self.assertTrue(self.canvas.find_withtag("alert-target"))
-        self.view.set_alert_target(None)
+        self.view.set_alert_targets({})
         self.assertFalse(self.canvas.find_withtag("alert-target"))
+
+    def test_plus_focus_and_team_comparison_recalculate_scale_and_actions(self):
+        self.rows[(4, "total")] = [quote(4, 2, 150), quote(4, 4, 160)]
+        self.view.reload()
+        self.assertGreaterEqual(self.view.price_range[1], 160)
+        point, _ = self.canvas.find_withtag("point-4")
+        self.assertEqual(self.canvas.type(point), "polygon")
+        self.assertEqual(self.view.summary[4][0].get(), "¥160.00")
+
+        self.view.readouts[4].selector.invoke()
+        self.assertEqual(self.view.scope.get(), "Plus")
+        self.assertFalse(self.canvas.find_withtag("series-1"))
+        self.assertTrue(self.canvas.find_withtag("series-4"))
+        self.assertGreaterEqual(self.view.price_range[0], 140)
+        self.view._hover(self.event(4, 160))
+        self.assertTrue(self.canvas.find_withtag("hover-tier-4"))
+        self.assertFalse(self.canvas.find_withtag("hover-tier-3"))
+        self.view._open_point(self.event(4, 160))
+        self.assertEqual(self.launch, ["https://shop.example/4/4"])
+        self.view._show_quotes()
+        self.assertEqual(self.options, [(4, "total")])
+
+        self.view.scope_picker.set(chart.TEAM_CURVES)
+        self.view.scope_picker.event_generate("<<ComboboxSelected>>")
+        self.assertLess(self.view.price_range[1], 20)
+        self.assertTrue(self.canvas.find_withtag("series-3"))
+        self.assertFalse(self.canvas.find_withtag("series-4"))
+        self.view.readouts[4].selector.invoke()
+        self.view.readouts[4].selector.invoke()
+        self.assertEqual(self.view.scope.get(), chart.ALL_CURVES)
 
     def test_period_buttons_filter_records_and_fit_the_window(self):
         self.rows[(1, "total")] = [quote(1, minute, 16) for minute in (-561, -560, -21, -20, 0, 41)]
@@ -221,6 +256,7 @@ class TrendDashboardTests(unittest.TestCase):
                 else:
                     buttons = list(self.view.range_buttons.values())
                 buttons.append(self.view.reset_button)
+                buttons.append(self.view.scope_picker)
                 for button in buttons:
                     self.assertTrue(button.winfo_ismapped())
                     relative_x = button.winfo_rootx() - self.window.winfo_rootx()
@@ -232,6 +268,21 @@ class TrendDashboardTests(unittest.TestCase):
                 ticks = self.canvas.find_withtag("time-tick")
                 self.assertTrue(ticks)
                 self.assertTrue(all(self.canvas.bbox(tick)[3] <= self.canvas.winfo_height() for tick in ticks))
+
+    def test_multiple_day_ranges_select_individual_rolling_windows(self):
+        now = int(DecemberClock.current.timestamp())
+        points = [dict(quote(4, 0, 80), bucket=now - days * chart.DAY_SECONDS) for days in range(1, 7)]
+        self.rows[(4, "total")] = points
+        for days in (2, 3, 4, 5):
+            with self.subTest(days=days):
+                period = f"近 {days} 天"
+                self.view.range_buttons[period].invoke()
+                self.assertIn(period, self.view.range_picker.cget("values"))
+                self.assertEqual(self.view.full_range, (now - days * chart.DAY_SECONDS, now))
+                self.assertEqual(len(self.view.series_data[4]), days)
+                labels = [self.canvas.itemcget(item, "text") for item in self.canvas.find_withtag("time-tick")]
+                self.assertTrue(labels)
+                self.assertTrue(all(len(label) == 5 for label in labels))
 
     def test_rolling_period_shows_adjacent_dates_at_midnight(self):
         morning = DecemberClock.current.replace(day=4, hour=1, minute=20)
@@ -260,10 +311,17 @@ class TrendDashboardTests(unittest.TestCase):
             self.assertLessEqual(y2, self.canvas.winfo_height())
             self.assertGreaterEqual(x1, 0)
             self.assertGreaterEqual(y1, bottom)
+        self.rows[(4, "hourly")] = [quote(4, 4, 13.45)]
+        self.view.metric_buttons[chart.HOURLY_LABEL].invoke()
+        self.window.update()
+        card = self.view.readouts[4]
+        self.assertEqual(self.view.summary[4][0].get(), "¥13.45")
+        self.assertGreaterEqual(card.selector.winfo_width(), card.selector.winfo_reqwidth())
         self.window.geometry("1010x650")
         self.window.update()
         self.assertFalse(self.view.short)
-        self.assertTrue(all(detail.winfo_ismapped() for _, detail in self.view.readouts))
+        self.assertTrue(all(card.detail.winfo_ismapped() for card in self.view.readouts.values()))
+        self.assertEqual(self.view.summary[4][0].get(), "¥13.45/小时")
 
     def test_long_view_keeps_extrema_and_two_series(self):
         days = 14 * 24 * 60

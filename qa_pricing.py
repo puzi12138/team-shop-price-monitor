@@ -168,6 +168,38 @@ class PricingWindowTests(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(tier_for(title, context), tier)
 
+    def test_plus_classification_requires_a_subscription_offer(self):
+        for title, context, tier in (
+            ("ＣｈａｔＧＰＴＰｌｕｓ 成品號", "", 4),
+            ("Ｇ＿ＰＴ Plus 月卡｜菲区正规", "", 4),
+            ("upi,gopay渠道 手搓plus 带账密2FA 质保一小时内首登 默认日抛", "", 4),
+            ("PLUS 菲律宾自助充值卡密", "", 4),
+            ("〖官方充值〗Codex Plus 1个月丨菲区代充", "", 4),
+            ("官网直充 月卡", "ChatGPT Plus 正价代充", 4),
+            ("ChatGPT Plus 月卡", "ChatGPT/Claude/Gemini", 4),
+            ("Gemini Plus 会员", "chatgpt-plus", None),
+            ("京东PLUS会员", "", None),
+            ("WPS Plus 会员", "", None),
+            ("音乐 Plus 会员", "", None),
+            ("iPhone 15 Plus 月租", "", None),
+            ("芒果TV Plus 充值月卡", "", None),
+            ("Disney Plus 菲区会员充值", "chatgpt-plus", None),
+            ("微软 Microsoft 365 Plus 会员", "", None),
+            ("Apple One Plus 会员充值", "", None),
+            ("甲店 Plus 会员", "Plus", None),
+            ("ChatGPT Plus 半价链接", "chatgpt-plus", None),
+            ("ChatGPT Plus 半价试用资格号", "chatgpt-plus", None),
+            ("【仅反代无账密】 Codex Plus/Team2X 仅提供sub2/cpa格式下载", "chatgpt-plus", None),
+            ("ChatGPT Plus 补差价", "", None),
+            ("ChatGPT Plus 教程", "", None),
+            ("ChatGPT Plus 二车", "", None),
+            ("5x Team 头车｜也卖 GPT Plus 月卡", "", None),
+            ("Team 头车（非 Plus）", "", 1),
+            ("三车 5x Team 群内也聊plus", "", 3),
+        ):
+            with self.subTest(title=title, context=context):
+                self.assertEqual(tier_for(title, context), tier)
+
 
 if __name__ == "__main__":
     unittest.main()

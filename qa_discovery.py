@@ -71,13 +71,37 @@ class Fixture:
 
 
 class ShopDiscoveryTests(unittest.TestCase):
-    def test_all_related_shops_are_deduplicated_without_importing_related_quotes(self):
+    def test_all_related_shops_are_deduplicated_without_importing_unrelated_quotes(self):
         fixture = Fixture()
         with patch.object(price_source, "_STATE", {}):
             rows, seeds, notes = price_source.fetch_priceai(fixture.fetch)
         self.assertEqual([shop(number) for number in range(100, 131)], [seed["url"] for seed in seeds])
         self.assertEqual([fixture.offer(100)["url"]], [row["url"] for row in rows])
         self.assertTrue(any("ChatGPT 相关榜单另发现 30 家" in note for note in notes))
+
+    def test_plus_snapshot_keeps_distinct_variants_and_rejects_misclassified_listings(self):
+        fixture = Fixture()
+        shared = fixture.offer(101)
+        daily_url = shared["url"] + "?term=1#daily"
+        monthly_url = shared["url"] + "?term=30#month"
+        trial, recharge = fixture.products[1:3]
+        trial["top_offers"] = [
+            dict(shared, url=daily_url, title="Plus 日抛成品号", stock_count=1, min_order_quantity=2),
+            dict(fixture.offer(102), title="ChatGPT Plus 试用资格号"),
+            dict(fixture.offer(103), title="【仅反代无账密】Codex PLUS/Team2X"),
+        ]
+        recharge["top_offers"] = [dict(shared, url=monthly_url, title="ChatGPT Plus 月卡", price=99)]
+        with patch.object(price_source, "_STATE", {}):
+            rows, _, _ = price_source.fetch_priceai(fixture.fetch)
+        self.assertEqual([POINTER, SNAPSHOT], fixture.calls)
+        by_url = {row["url"]: row for row in rows}
+        self.assertEqual(set(by_url), {fixture.offer(100)["url"], daily_url, monthly_url})
+        self.assertEqual(by_url[daily_url]["context"], "chatgpt-plus")
+        self.assertEqual(by_url[daily_url]["min_order_quantity"], 2)
+        self.assertIs(by_url[daily_url]["stock"], False)
+        self.assertEqual(by_url[monthly_url]["context"], "chatgpt-plus-recharge")
+        self.assertEqual(by_url[monthly_url]["price"], 99)
+        self.assertIs(by_url[monthly_url]["stock"], True)
 
     def test_previous_cache_recovers_from_failed_same_snapshot_upgrade(self):
         fixture = Fixture()
@@ -103,7 +127,8 @@ class ShopDiscoveryTests(unittest.TestCase):
             self.assertEqual([shop(number) for number in range(100, 131)], [seed["url"] for seed in seeds])
             self.assertIs(rows[0]["stock"], True)
             cache = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(2, cache["discovery_version"])
+            self.assertEqual(3, cache["discovery_version"])
+            self.assertEqual(set(cache["plus"]), {"chatgpt-plus", "chatgpt-plus-recharge"})
             self.assertNotIn("related_count", cache)
 
 
