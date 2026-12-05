@@ -29,6 +29,11 @@ def init_metrics(db):
     if "cadence_seconds" not in minimum_columns:
         db.execute(f"ALTER TABLE market_minimums ADD COLUMN cadence_seconds INTEGER NOT NULL DEFAULT {LEGACY_BUCKET_SECONDS}")
     db.execute("CREATE INDEX IF NOT EXISTS market_minimum_time ON market_minimums(observed_at)")
+    db.execute("""CREATE TABLE IF NOT EXISTS market_alert_preferences(
+        id INTEGER PRIMARY KEY CHECK(id=1), threshold TEXT NOT NULL,
+        inclusive INTEGER NOT NULL, enabled INTEGER NOT NULL)""")
+    db.execute("INSERT OR IGNORE INTO market_alert_preferences VALUES(1,?,0,1)",
+               (format(PRICE_LIMIT, ".2f"),))
     db.execute("""CREATE TABLE IF NOT EXISTS market_alert_state(
         product_key TEXT PRIMARY KEY, in_stock INTEGER NOT NULL, price TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS market_alerts(
@@ -54,6 +59,50 @@ def _amount(value):
     return None
 
 
+def alert_preferences(db):
+    record = db.execute("SELECT threshold,inclusive,enabled FROM market_alert_preferences WHERE id=1").fetchone()
+    return {"threshold": record["threshold"], "inclusive": bool(record["inclusive"]),
+            "enabled": bool(record["enabled"])}
+
+
+def _meets_threshold(total, preferences):
+    threshold = Decimal(preferences["threshold"])
+    return (preferences["enabled"] and total is not None and
+            (total <= threshold if preferences["inclusive"] else total < threshold))
+
+
+def set_alert_preferences(db, threshold, inclusive=False, enabled=True):
+    try:
+        amount = Decimal(str(threshold).strip())
+        if not amount.is_finite() or not 0 <= amount <= 1_000_000_000 or amount != amount.quantize(Decimal(".01")):
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        raise ValueError("请输入非负的提醒价格，最多保留两位小数。") from None
+    if not isinstance(inclusive, bool) or not isinstance(enabled, bool):
+        raise ValueError("提醒设置无效。")
+    settings = {"threshold": format(abs(amount), ".2f"), "inclusive": inclusive, "enabled": enabled}
+    previous = alert_preferences(db)
+    if settings == previous:
+        return settings
+
+    db.execute("UPDATE market_alert_preferences SET threshold=?,inclusive=?,enabled=? WHERE id=1",
+               (settings["threshold"], inclusive, enabled))
+    # Forget only the deduplication entries for prices newly covered by the
+    # rule. Their next confirmed round can then generate a new notification.
+    if enabled:
+        records = db.execute("SELECT product_key,price FROM market_alert_state WHERE in_stock=1").fetchall()
+        db.executemany("DELETE FROM market_alert_state WHERE product_key=?",
+                       ((record["product_key"],) for record in records
+                        if _meets_threshold(_amount(record["price"]), settings)
+                        and not _meets_threshold(_amount(record["price"]), previous)))
+    reason = "低价提醒已暂停" if not enabled else "现价未满足新的提醒条件"
+    records = db.execute("SELECT id,price FROM market_alerts WHERE state IN ('pending','submitting')").fetchall()
+    db.executemany("UPDATE market_alerts SET state='closed',delivery=? WHERE id=?",
+                   ((reason, record["id"]) for record in records
+                    if not _meets_threshold(_amount(record["price"]), settings)))
+    return settings
+
+
 def _beijing_text(timestamp):
     return datetime.fromtimestamp(timestamp, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -77,15 +126,15 @@ def _invalidate(db, key, detail):
         WHERE product_key=? AND state IN ('pending','submitting')""", (detail, key))
 
 
-def _record_available(db, row, total, revision, timestamp, expiry):
+def _record_available(db, row, total, revision, timestamp, expiry, preferences):
     key = row["key"]
     price = format(total, ".2f")
     previous = db.execute("SELECT in_stock,price FROM market_alert_state WHERE product_key=?", (key,)).fetchone()
     db.execute("""INSERT INTO market_alert_state VALUES(?,1,?)
         ON CONFLICT(product_key) DO UPDATE SET in_stock=1,price=excluded.price""", (key, price))
 
-    if total >= PRICE_LIMIT:
-        _invalidate(db, key, "现价已达到 ¥15")
+    if not _meets_threshold(total, preferences):
+        _invalidate(db, key, "现价未满足提醒条件" if preferences["enabled"] else "低价提醒已暂停")
         return
 
     db.execute("""UPDATE market_alerts SET state='closed',delivery='现价已变动'
@@ -95,12 +144,14 @@ def _record_available(db, row, total, revision, timestamp, expiry):
         WHERE product_key=? AND state IN ('pending','submitting') AND price=?""",
         (revision, expiry, *_metadata(row), key, price))
 
+    threshold = preferences["threshold"].rstrip("0").rstrip(".")
     if previous is None:
-        reason = "首次低于 ¥15"
+        condition = "不高于" if preferences["inclusive"] else "低于"
+        reason = f"首次{condition} ¥{threshold}"
     elif not previous["in_stock"]:
         reason = "补货"
-    elif Decimal(previous["price"]) >= PRICE_LIMIT:
-        reason = "降至 ¥15 以下"
+    elif not _meets_threshold(_amount(previous["price"]), preferences):
+        reason = f"降至 ¥{threshold} 或更低" if preferences["inclusive"] else f"跌破 ¥{threshold}"
     elif total < Decimal(previous["price"]):
         reason = "降价"
     else:
@@ -129,6 +180,7 @@ def finish_round(db, rows, now):
     if not updated:
         return
     revision = db.execute("SELECT revision FROM market_round WHERE id=1").fetchone()[0]
+    preferences = alert_preferences(db)
     bucket = _minimum_bucket(db, timestamp)
     cutoff = timestamp - HISTORY_SECONDS
     db.execute("DELETE FROM market_minimums WHERE observed_at<?", (cutoff,))
@@ -157,7 +209,7 @@ def finish_round(db, rows, now):
         qualifier = row.get("qualifier") or ""
         eligible = row["eligible"] and not qualifier
         if eligible:
-            _record_available(db, row, total, revision, timestamp, expires_at)
+            _record_available(db, row, total, revision, timestamp, expires_at, preferences)
         if row.get("total_eligible", eligible):
             candidates = [("total", total, qualifier)]
         else:

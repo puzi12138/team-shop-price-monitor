@@ -319,6 +319,64 @@ class MonitorFeatureAcceptance(unittest.TestCase):
         self.assertEqual(self.fixture.notifications[0]["id"], self.fixture.notifications[1]["id"])
         self.assertEqual(monitor.alerts()[0]["delivery"], "已提交 Windows")
 
+    def test_custom_alert_threshold_notifies_only_newly_eligible_prices_after_restart(self):
+        monitor = self.fixture.build()
+        self.assertEqual(monitor.alert_preferences(), {"threshold": "15.00", "inclusive": False, "enabled": True})
+        self.fixture.store_rows = [item("G6101", 14, tier=1), item("G6102", 18, tier=2),
+                                    item("G6103", 9, tier=3, quantity=2), item("G6104", 18.01, tier=3)]
+        self.fixture.refresh(monitor, 0)
+        self.assertEqual([row["url"] for row in self.fixture.notifications], [PRODUCTS + "G6101"])
+
+        preferences = monitor.set_alert_preferences("18", inclusive=True)
+        self.assertEqual(preferences, {"threshold": "18.00", "inclusive": True, "enabled": True})
+        monitor = self.fixture.build()
+        self.assertEqual(monitor.alert_preferences(), preferences)
+        self.assertEqual(len(self.fixture.notifications), 1)
+        self.fixture.refresh(monitor, 5)
+        self.assertCountEqual([(row["url"], row["price"]) for row in self.fixture.notifications[1:]],
+                              [(PRODUCTS + "G6102", "18.00"), (PRODUCTS + "G6103", "18.00")])
+        self.fixture.refresh(monitor, 10)
+        self.assertEqual(len(self.fixture.notifications), 3)
+
+    def test_disabling_alerts_cancels_pending_delivery_and_price_history_continues(self):
+        monitor = self.fixture.build()
+        self.fixture.delivery_results = [(False, "模拟 Windows 未接受")]
+        self.fixture.store_rows = [item("G6201", 10)]
+        self.fixture.refresh(monitor, 0)
+        self.assertEqual(len(self.fixture.notifications), 1)
+
+        monitor.set_alert_preferences("15", enabled=False)
+        self.assertEqual(monitor.alerts()[0]["delivery"], "低价提醒已暂停")
+        self.fixture.refresh(monitor, 5)
+        self.assertEqual(len(self.fixture.notifications), 1)
+        self.check_points(monitor, 2, "total", [(0, 10, "G6201"), (5, 10, "G6201")])
+
+        monitor.set_alert_preferences("15")
+        self.assertEqual(len(self.fixture.notifications), 1)
+        self.fixture.refresh(monitor, 10)
+        self.assertEqual(len(self.fixture.notifications), 2)
+        self.assertNotEqual(self.fixture.notifications[0]["id"], self.fixture.notifications[1]["id"])
+
+    def test_alert_rule_validation_leaves_settings_intact(self):
+        monitor = self.fixture.build()
+        preferences = monitor.set_alert_preferences("12.34", inclusive=True)
+        for threshold in ("", "NaN", "Infinity", "-0.01", "1.234", "1000000000.01"):
+            with self.subTest(threshold=threshold), self.assertRaises(ValueError):
+                monitor.set_alert_preferences(threshold)
+        self.assertEqual(monitor.alert_preferences(), preferences)
+
+    def test_upgrade_preserves_notification_deduplication(self):
+        with closing(sqlite3.connect(self.path / "monitor.sqlite3")) as db, db:
+            db.execute("""CREATE TABLE market_alert_state(
+                product_key TEXT PRIMARY KEY, in_stock INTEGER NOT NULL, price TEXT)""")
+            for product, price in (("G6301", "12.00"), ("G6302", "15.00")):
+                key = monitor_core.identity(dict(item(product, price), tier=2))
+                db.execute("INSERT INTO market_alert_state VALUES(?,1,?)", (json.dumps(key), price))
+        monitor = self.fixture.build()
+        self.fixture.store_rows = [item("G6301", 12), item("G6302", 14)]
+        self.fixture.refresh(monitor, 0)
+        self.assertEqual([row["url"] for row in self.fixture.notifications], [PRODUCTS + "G6302"])
+
     def test_upgrade_old_db_preserves_samples_without_inventing_history(self):
         with closing(sqlite3.connect(self.path / "monitor.sqlite3")) as db, db:
             db.executescript("""

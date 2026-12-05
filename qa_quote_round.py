@@ -80,6 +80,53 @@ class QuoteRoundTests(unittest.TestCase):
         self.monitor._record(PRICEAI, PRICEAI, [current, new, stale, replay], [], quote_revision=revision)
         self.assertEqual([row["url"] for row in self.monitor.latest_round()[1]], [new["url"]])
 
+    def test_saved_history_uses_old_samples_after_restart_and_pages_past_ties(self):
+        original = self.monitor._begin_quote_round()
+        head = offer("G1001", price=7, title="5x Team 头车 上车后 5 小时踢 A_1", min_order_quantity=2)
+        second = offer("G1002", stock=False, title="5x Team 二车 上车后 5 小时踢 AA1")
+        self.monitor._record(FIRST, "A", [head, second], [], quote_revision=original)
+        self.finish(original)
+
+        self.now += timedelta(hours=11)
+        current = self.monitor._begin_quote_round()
+        latest = offer("G1003")
+        self.monitor._record(SECOND, "B", [latest], [], quote_revision=current)
+        self.finish(current)
+
+        resumed = self.new_monitor()
+        self.assertEqual([row["url"] for row in resumed.latest_round()[1]], [latest["url"]])
+        relevant = resumed.saved_history(tier=1, stock="in", source="店铺", search="a_1")
+        self.assertEqual(len(relevant), 1)
+        self.assertEqual((relevant[0]["url"], relevant[0]["total_price"], relevant[0]["hourly_price"]),
+                         (head["url"], "14.00", "2.80"))
+        self.assertEqual([row["url"] for row in resumed.saved_history(stock="out")], [second["url"]])
+        self.assertEqual([row["url"] for row in resumed.saved_history(hours=10)], [latest["url"]])
+
+        page_urls = []
+        before = None
+        for _ in range(3):
+            row, = resumed.saved_history(before=before, limit=1)
+            before = (row["checked_at"], row["offer_id"])
+            page_urls.append(row["url"])
+        self.assertEqual(page_urls, [latest["url"], second["url"], head["url"]])
+        self.assertEqual(resumed.saved_history(before=before, limit=1), [])
+
+    def test_duration_filter_uses_usable_time_only(self):
+        revision = self.monitor._begin_quote_round()
+        rows = [
+            offer("G3100", title="5x Team 二车 上车后10小时踢"),
+            offer("G3101", title="5x Team 二车 12/4 23点踢"),
+            offer("G3102", title="5x Team 二车 质保10小时"),
+            offer("G3103", title="5x Team 二车 12/4 12点踢"),
+        ]
+        self.monitor._record(FIRST, "A", rows, [], quote_revision=revision)
+        current = {row["url"]: row["remaining_hours"] for row in self.monitor.latest_round()[1]}
+        self.assertEqual([current[row["url"]] for row in rows], [10, 8, None, None])
+        for shift, inside in ((-1, False), (0, True), (1, True)):
+            self.now = START - timedelta(hours=2) + timedelta(seconds=shift)
+            quote = next(row for row in self.monitor.latest_round()[1] if row["url"] == rows[1]["url"])
+            self.assertEqual(quote["remaining_hours"] <= 10, inside)
+
     def test_unchanged_local_snapshot_is_marked_as_reused(self):
         path = Path(self.folder) / "price-cache.json"
         fetch = Mock()

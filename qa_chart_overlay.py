@@ -7,13 +7,16 @@ import tkinter as tk
 import unittest
 
 
+from market_metrics import REFRESH_SECONDS
 import trend_view as chart
 
 
 class DecemberClock(datetime):
+    current = datetime(2026, 12, 3, 18, 20, tzinfo=chart.BEIJING)
+
     @classmethod
     def now(cls, tz=None):
-        return datetime(2026, 12, 3, 18, 20, tzinfo=chart.BEIJING).astimezone(tz)
+        return cls.current.astimezone(tz)
 
 
 BASE = int(datetime(2026, 12, 3, 17, 40, tzinfo=chart.BEIJING).timestamp())
@@ -96,12 +99,12 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertIn("17:46", self.view.summary[1][1].get())
 
     def test_five_minute_series_keeps_legacy_spacing_and_breaks_at_missing_samples(self):
-        first = dict(quote(2, 8, 12), bucket=BASE + 8 * 60 + 1, cadence_seconds=chart.REFRESH_SECONDS)
+        first = dict(quote(2, 8, 12), bucket=BASE + 8 * 60 + 1, cadence_seconds=REFRESH_SECONDS)
         points = [quote(2, minute, 14) for minute in (0, 2, 6, 8)]
-        points.extend([first, *(dict(quote(2, minute, 14), cadence_seconds=chart.REFRESH_SECONDS)
+        points.extend([first, *(dict(quote(2, minute, 14), cadence_seconds=REFRESH_SECONDS)
                                 for minute in (10, 15, 25, 30))])
         self.rows[(2, "total")] = points
-        self.rows[(3, "total")] = [dict(quote(3, minute, 16), cadence_seconds=chart.REFRESH_SECONDS)
+        self.rows[(3, "total")] = [dict(quote(3, minute, 16), cadence_seconds=REFRESH_SECONDS)
                                    for minute in (10, 20, 25)]
         self.view.reload()
 
@@ -161,6 +164,57 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertEqual(self.view.summary[3][1].get(), "趋势记录读取失败")
         self.assertTrue(self.canvas.find_withtag("point-2"))
 
+    def test_period_buttons_filter_records_and_fit_the_window(self):
+        self.rows[(1, "total")] = [quote(1, minute, 16) for minute in (-561, -560, -21, -20, 0, 41)]
+        self.view.reload()
+        self.assertEqual(self.view.period.get(), chart.DEFAULT_PERIOD)
+        self.assertEqual(self.view.full_range[1] - self.view.full_range[0], 10 * 3600)
+        self.assertEqual(sorted(self.view.series_data[1]), [BASE + minute * 60 for minute in (-560, -21, -20, 0)])
+
+        hourly = self.view.range_buttons["近 1 小时"]
+        hourly.invoke()
+        self.assertTrue(hourly.instate(["selected"]))
+        self.assertFalse(self.view.range_buttons[chart.DEFAULT_PERIOD].instate(["selected"]))
+        self.assertEqual(self.view.full_range[1] - self.view.full_range[0], 3600)
+        self.assertEqual(sorted(self.view.series_data[1]), [BASE - 20 * 60, BASE])
+
+        for width in (650, 900):
+            with self.subTest(width=width):
+                self.window.geometry(f"{width}x435")
+                self.window.update()
+                picker = self.view.range_picker
+                if picker.winfo_ismapped():
+                    self.assertEqual(picker.cget("values"), tuple(self.view.range_buttons))
+                    picker.set(chart.DEFAULT_PERIOD)
+                    picker.event_generate("<<ComboboxSelected>>")
+                    self.assertEqual(self.view.full_range[1] - self.view.full_range[0], 10 * 3600)
+                    buttons = [picker]
+                else:
+                    buttons = list(self.view.range_buttons.values())
+                buttons.append(self.view.reset_button)
+                for button in buttons:
+                    self.assertTrue(button.winfo_ismapped())
+                    relative_x = button.winfo_rootx() - self.window.winfo_rootx()
+                    self.assertGreaterEqual(relative_x, 0)
+                    self.assertLessEqual(relative_x + button.winfo_reqwidth(), width)
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                self.view._draw()
+                self.assertIsNotNone(self.view.plot_bounds)
+                ticks = self.canvas.find_withtag("time-tick")
+                self.assertTrue(ticks)
+                self.assertTrue(all(self.canvas.bbox(tick)[3] <= self.canvas.winfo_height() for tick in ticks))
+
+    def test_rolling_period_shows_adjacent_dates_at_midnight(self):
+        morning = DecemberClock.current.replace(day=4, hour=1, minute=20)
+        with patch.object(DecemberClock, "current", morning):
+            self.view.reload()
+            dates = [self.canvas.itemcget(item, "text") for item in self.canvas.find_withtag("time-tick")]
+            self.assertTrue(any(date.startswith("12-03\n") for date in dates))
+            self.assertTrue(any(date.startswith("12-04\n") for date in dates))
+            self.view.range_buttons[chart.TODAY_LABEL].invoke()
+            self.assertEqual(chart._beijing_time(self.view.full_range[0]).hour, 0)
+            self.assertFalse(self.view.times)
+
     def test_long_view_keeps_extrema_and_two_series(self):
         days = 14 * 24 * 60
         for tier in chart.SERIES:
@@ -174,6 +228,7 @@ class TrendDashboardTests(unittest.TestCase):
             coordinates = self.canvas.coords(line)
             self.assertLess(len(coordinates), 2 * len(self.view.visible_times))
             self.assertAlmostEqual(min(coordinates[1::2]), self.view._y(99))
+            self.assertEqual(len(self.canvas.find_withtag(f"point-{tier}")), 1)
 
 
 if __name__ == "__main__":

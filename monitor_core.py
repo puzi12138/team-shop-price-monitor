@@ -9,6 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from math import ceil
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -779,6 +780,15 @@ class Monitor:
         with self.connect() as db:
             return market_metrics.trend(db, tier, metric, self.clock())
 
+    def alert_preferences(self):
+        with self.connect() as db:
+            return market_metrics.alert_preferences(db)
+
+    def set_alert_preferences(self, threshold, inclusive=False, enabled=True):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return market_metrics.set_alert_preferences(db, threshold, inclusive, enabled)
+
     def alerts(self, tier=None):
         with self.connect() as db:
             return market_metrics.alerts(db, tier, self.clock())
@@ -820,6 +830,9 @@ class Monitor:
                 continue
             expiry, hours, _ = pricing_window(r["title"], r["listed_at"] or None, now)
             r["total_price"], r["hourly_price"] = amounts(r["price"], r["min_qty"], hours)
+            # The table polls twice a second. Whole minutes keep a stable row
+            # between changes and rounding up preserves inclusive hour cutoffs.
+            r["remaining_hours"] = ceil(hours * 60) / 60 if hours is not None else None
             if r["enabled"] == 0:
                 status = "店铺已暂停"
             elif not r["seen"]:
@@ -853,4 +866,43 @@ class Monitor:
                    WHERE offer_id=? ORDER BY checked_at DESC""", (row["id"],))]
         for r in records:
             r["stock"] = None if r["stock"] is None else bool(r["stock"])
+        return records
+
+    def saved_history(self, *, hours=14 * 24, tier=None, source=None, stock="all",
+                      search="", before=None, limit=201):
+        """Read a page of saved samples, including products absent from the current round."""
+        now = self.clock().astimezone(BEIJING)
+        cutoff = now - timedelta(hours=min(hours, market_metrics.HISTORY_SECONDS / 3600))
+        clauses = ["s.checked_at>=?"]
+        parameters = [cutoff.strftime("%Y-%m-%d %H:%M:%S")]
+        if before is not None:
+            clauses.append("(s.checked_at,s.offer_id)<(?,?)")
+            parameters.extend(before)
+        if tier is not None:
+            clauses.append("o.tier=?")
+            parameters.append(tier)
+        if source:
+            clauses.append("o.source=?")
+            parameters.append(source)
+        stock_clause = {"all": "", "in": "s.stock=1", "out": "s.stock=0", "unknown": "s.stock IS NULL"}[stock]
+        if stock_clause:
+            clauses.append(stock_clause)
+        term = search.strip().lower()
+        if term:
+            clauses.append("(instr(lower(o.title),?) OR instr(lower(o.shop),?) OR instr(lower(o.url),?))")
+            parameters.extend((term, term, term))
+
+        # For a product filter, match each title or shop once and use the index
+        # on its samples. An unfiltered page walks the sample time index instead.
+        tables = "offers o CROSS JOIN samples s" if tier is not None or source or term else "samples s JOIN offers o"
+        where = " AND ".join(clauses)
+        query = f"""SELECT s.offer_id,o.url,o.tier,o.title,o.shop,o.source,
+                    s.checked_at,s.price,s.currency,s.stock,s.total_price,s.hourly_price
+                    FROM {tables} ON o.id=s.offer_id WHERE {where}
+                    ORDER BY s.checked_at DESC,s.offer_id DESC LIMIT ?"""
+        parameters.append(max(1, min(limit, 501)))
+        with self.connect() as db:
+            records = [dict(row) for row in db.execute(query, parameters)]
+        for row in records:
+            row["stock"] = None if row["stock"] is None else bool(row["stock"])
         return records

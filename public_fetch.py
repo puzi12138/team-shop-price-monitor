@@ -15,10 +15,10 @@ from shop_catalog import PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API
 
 
 CATALOG_PAUSE_SECONDS = 90
-# Normal storefront reads can share a 2.5 second platform slot. A platform
+# Normal storefront reads can share a 2 second platform slot. A platform
 # response that explicitly reports a limit switches the monitor back to the
 # established 3 second spacing and keeps that safer setting across restarts.
-LDXP_REQUEST_INTERVAL = 2.5
+LDXP_REQUEST_INTERVAL = 2.0
 LDXP_LIMITED_INTERVAL = 3.0
 
 

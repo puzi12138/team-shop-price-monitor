@@ -6,12 +6,13 @@
 
 ## 报价、趋势与提醒
 
-- **在一张图上比较三个车次。** 头车用橙色短虚线和三角，二车用青绿色实线和圆点，三车用紫色长虚线和菱形。三条线共用时间轴和价格刻度，可切换最低总价和最低每小时估价，查看当天或近 14 天。空心点表示到期待核。将鼠标移到数据点，可对照三个车次在同一时段的最低报价和店铺。
+- **在一张图上比较三个车次。** 头车用橙色短虚线和三角，二车用青绿色实线和圆点，三车用紫色长虚线和菱形。首页默认显示近 10 小时的最低总价，可以切换每小时估价、当天及最长 14 天的历史。空心点表示到期待核。将鼠标移到数据点，可对照三个车次在同一时段的最低报价和店铺。
 - **查看本轮报价。** 新一轮开始时清空报价表，PriceAI 与不同平台的店铺并行读取。店铺返回后，表格陆续显示当轮读到的头车、二车和三车报价。整轮结束时更新趋势和低价提醒。查看某件商品此前的价格，可选中它并点「价格历史」。
 - **找到曲线对应的商品。** 双击数据点打开商品。点「查看报价」可同时看三个车次，也可以从图上方的车次卡片进入单车报价，核对各商品是否参与最低价比较。
 - **看实际起购成本。** 总价按单件价乘最低起购量计算。小时估价按总价除以剩余可用小时计算，只标质保时长的商品小时价留空。历史点使用采样当时的剩余时间。
-- **低于 15 元时提醒。** 本轮在原店确认有货、有效的人民币报价才参与统计。同款同规格优先采用店内价。持续有货且价格相同只提醒一次，降价或确认缺货后补货可再次提醒。点击 Windows 通知可打开商品。
-- **添加自己的店铺。** 在「店铺」粘贴店铺地址，导入浏览器保存的 PriceAI 报价页，或在启动器旁保存个人的 `常用店铺.json`。程序从多个 ChatGPT 相关公开榜单发现商家。16688 读取整店目录，链动每店每次读取一页并记住进度，云猫每次最多读 12 页。链动正常请求间隔 2.5 秒，平台明确限流后自动恢复 3 秒并保留更安全的间隔，遇到限流时转去读取其他平台。
+- **设置到价提醒。** 三个车次共用一个人民币起购总价门槛。默认低于 15 元时发 Windows 通知。可调整金额、选择是否包含等于门槛的报价，或暂停提醒。设置自动保存在本机。整轮结束时按原店核实的有效库存判断，持续同价只提醒一次。点击通知可打开商品。
+- **翻看本地历史。** 程序保存近 14 天的采样。重启后会自动读取，上一轮已消失的商品也能在「本地历史」找到。当前报价还可以按剩余可用时长筛选，例如筛出 10 小时以内的商品。
+- **添加自己的店铺。** 在「店铺」粘贴店铺地址，导入浏览器保存的 PriceAI 报价页，或在启动器旁保存个人的 `常用店铺.json`。程序从多个 ChatGPT 相关公开榜单发现商家。16688 读取整店目录，链动每店每次读取一页并记住进度，云猫每次最多读 12 页。链动正常请求间隔 2 秒，平台明确限流后自动恢复 3 秒并保留更安全的间隔，遇到限流时转去读取其他平台。
 
 监控在窗口打开期间运行。店铺、历史和缓存保存在 `%LOCALAPPDATA%\TeamShopPriceMonitor`。升级时先关闭上一版，将新版解压到另一个文件夹即可沿用本地记录。更多操作见[使用说明](./使用说明.txt)。
 
@@ -34,7 +35,7 @@ py -3.12 -m unittest discover -s . -p "qa*.py"
 构建脚本从本机 64 位 CPython 3.12 复制所需运行时，并使用系统 .NET Framework 的 C# 编译器生成启动器。选择一个尚未存在的输出目录。以下命令在仓库根目录执行。
 
 ```powershell
-py -3.12 build_portable.py --destination dist-win64 main.py catalog_rules.py market_metrics.py monitor_core.py monitor_ui.py portable_shops.py price_source.py public_fetch.py shop_catalog.py shop_import.py trend_view.py windows_alerts.py
+py -3.12 build_portable.py --destination dist-win64 main.py catalog_rules.py market_metrics.py monitor_core.py monitor_ui.py portable_shops.py price_history_view.py price_source.py public_fetch.py shop_catalog.py shop_import.py trend_view.py windows_alerts.py
 Copy-Item -LiteralPath '使用说明.txt' -Destination 'dist-win64'
 Compress-Archive -Path 'dist-win64/*' -DestinationPath 'TeamShopPriceMonitor-Windows-x64.zip'
 ```

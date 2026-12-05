@@ -121,7 +121,7 @@ class CatalogBackoffTests(unittest.TestCase):
 
         with TemporaryDirectory() as folder:
             monitor = Monitor(folder, starter_shops=())
-            self.assertEqual(monitor.interval_for("wzyp.cn"), 2.5)
+            self.assertEqual(monitor.interval_for("wzyp.cn"), 2.0)
             monitor.delay_host("wzyp.cn", time.time() + 60)
             restarted = Monitor(folder, starter_shops=())
             self.assertEqual(restarted.interval_for("wzyp.cn"), 3.0)
@@ -134,4 +134,4 @@ class CatalogBackoffTests(unittest.TestCase):
             monitor = Monitor(folder, starter_shops=())
             monitor.delay_host("wzyp.cn", time.time() - 1)
             restarted = Monitor(folder, starter_shops=())
-            self.assertEqual(restarted.interval_for("wzyp.cn"), 2.5)
+            self.assertEqual(restarted.interval_for("wzyp.cn"), 2.0)
