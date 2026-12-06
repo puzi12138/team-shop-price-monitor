@@ -8,7 +8,7 @@ from math import ceil, floor, hypot, isfinite, log10
 import tkinter as tk
 from tkinter import font, ttk
 
-from market_metrics import LEGACY_BUCKET_SECONDS
+from market_metrics import LEGACY_BUCKET_SECONDS, REFRESH_SECONDS, trend_bucket_width
 from smooth_chart import paint_series
 
 
@@ -147,26 +147,29 @@ def _shared_tracks(segments_by_tier):
 
 def _sample_window(point):
     cadence = point[2].get("cadence_seconds") or LEGACY_BUCKET_SECONDS
-    start = point[0] // cadence * cadence
-    return start, start + cadence
+    width = trend_bucket_width(cadence)
+    start = point[0] // width * width
+    # A slower round can finish one bucket later without missing a scheduled scan.
+    tolerance = width if cadence > REFRESH_SECONDS else 0
+    return start, start + cadence, tolerance
 
 
 def _adjacent(previous, point):
     # During a cadence change a legacy bin may overlap the next recording.
-    return _sample_window(point)[0] <= _sample_window(previous)[1]
+    _, expected_end, tolerance = _sample_window(previous)
+    return _sample_window(point)[0] <= expected_end + tolerance
 
 
 def _shared_gaps(visible):
-    windows = sorted({_sample_window(point) for points in visible.values() for point in points})
+    windows = {point[0]: _sample_window(point) for points in visible.values() for point in points}
     gaps = []
-    covered_until = None
-    for start, end in windows:
-        if covered_until is None:
-            covered_until = end
-            continue
-        if start > covered_until:
-            gaps.append((covered_until, start))
-        covered_until = max(covered_until, end)
+    expected_end = None
+    tolerance = 0
+    for _, (start, end, next_tolerance) in sorted(windows.items()):
+        if expected_end is not None and start > expected_end + tolerance:
+            gaps.append((expected_end, start))
+        # After a cadence change the newer round sets the next expected window.
+        expected_end, tolerance = end, next_tolerance
     return gaps
 
 

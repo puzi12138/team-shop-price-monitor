@@ -458,6 +458,7 @@ class MonitorFeatureAcceptance(unittest.TestCase):
                 (2,'total',?,'12.00','5x Team 二车','测试店铺','店铺',?,?)
             """, (bucket, PRODUCTS + "G4002", bucket))
         monitor = self.fixture.build()
+        monitor.set_scan_interval_minutes(REFRESH_SECONDS // 60)
         self.check_points(monitor, 2, "total", [(0, 12, "G4002")])
         legacy, = monitor.trend(2, "total")
         self.assertEqual(legacy["cadence_seconds"], LEGACY_BUCKET_SECONDS)
@@ -475,6 +476,22 @@ class MonitorFeatureAcceptance(unittest.TestCase):
             (bucket + 1, "11.00", REFRESH_SECONDS),
             (bucket + REFRESH_SECONDS, "11.00", REFRESH_SECONDS),
         ])
+
+    def test_trend_keeps_historical_cadence_when_scan_interval_changes(self):
+        monitor = self.fixture.build()
+        for minute, cadence, price in ((0, 5, 13), (1, 30, 14), (31, 30, 15),
+                                       (43, 7, "15.50"), (50, 7, "15.75"),
+                                       (95, 1440, 16), (96, 1, 17), (97, 1, 18)):
+            monitor.set_scan_interval_minutes(cadence)
+            self.fixture.store_rows = [item("G4003", price)]
+            self.fixture.refresh(monitor, minute)
+
+        start = int(EPOCH.timestamp())
+        self.assertEqual([(point["bucket"] - start, point["value"], point["cadence_seconds"])
+                          for point in monitor.trend(2, "total")],
+                         [(0, "13.00", 300), (1, "14.00", 1800), (1800, "15.00", 1800),
+                          (2580, "15.50", 420), (3000, "15.75", 420),
+                          (5700, "16.00", 86400), (5760, "17.00", 60), (5820, "18.00", 60)])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ from urllib.parse import urlsplit
 import webbrowser
 
 from email_settings_view import EmailSettingsPanel
-from market_metrics import REFRESH_SECONDS
 from price_history_view import (ALL_TIERS, TIER_VALUES, PriceHistoryView,
                                 beijing_time, product_update_label)
 from trend_view import SERIES, TrendView
@@ -229,6 +228,10 @@ class DesktopMonitor:
         self.sort_column = "total_price"
         self.sort_descending = False
         self.automatic = tk.BooleanVar(window, value=True)
+        self.scan_interval_minutes = api.scan_interval_minutes()
+        self.scan_interval_input = tk.StringVar(window, value=str(self.scan_interval_minutes))
+        self.scan_interval_label = tk.StringVar(window, value=f"间隔 {self.scan_interval_minutes} 分钟")
+        self.scan_interval_message = tk.StringVar(window)
         self.platform_16688 = tk.BooleanVar(window, value=True)
         self.tier = tk.StringVar(window, value=ALL_TIERS)
         self.alert_tier = tk.StringVar(window, value=ALL_TIERS)
@@ -265,6 +268,7 @@ class DesktopMonitor:
         self._build()
         self._load_alert_preferences()
         self._reload_saved()
+        self._update_refresh_schedule()
         if self.progress.get() == "正在读取本地记录":
             self.progress.set("等待首次采样")
         self.window.after(150, self._start_refresh)
@@ -419,9 +423,12 @@ class DesktopMonitor:
         actions = ttk.Frame(header, style="Card.TFrame")
         actions.grid(row=0, column=2, sticky="e")
         self.auto_refresh_check = ttk.Checkbutton(
-            actions, text=f"{REFRESH_SECONDS // 60} 分钟自动刷新", variable=self.automatic,
+            actions, text="自动刷新", variable=self.automatic, command=self._update_refresh_schedule,
             style="Header.TCheckbutton")
-        self.auto_refresh_check.pack(side="left", padx=(0, px(12)))
+        self.auto_refresh_check.pack(side="left", padx=(0, px(9)))
+        self.scan_interval_button = ttk.Button(actions, textvariable=self.scan_interval_label,
+                                               command=self._focus_scan_interval, style="Quiet.TButton", width=12)
+        self.scan_interval_button.pack(side="left", padx=(0, px(8)))
         self.alert_rule_button = ttk.Button(actions, textvariable=self.alert_rule_text,
                                             command=self._focus_alert_settings, style="Quiet.TButton", width=13)
         self.alert_rule_button.pack(side="left", padx=(0, px(8)))
@@ -457,8 +464,6 @@ class DesktopMonitor:
             row, column, span = arrangement
             nav.grid(row=row, column=column, columnspan=span, sticky="ew",
                      padx=px(22) if inline else 0, pady=0 if inline else (px(6), 0))
-            self.auto_refresh_check.configure(text="自动刷新" if fitted < px(565)
-                                             else f"{REFRESH_SECONDS // 60} 分钟自动刷新")
 
         header.bind("<Configure>", arrange_header)
         footer_line = ttk.Frame(outer, padding=(px(5), px(6), px(5), 0))
@@ -696,13 +701,57 @@ class DesktopMonitor:
         self._shop_selection()
 
     def _build_status(self, tabs):
-        page = ttk.Frame(tabs, padding=(self._px(2), self._px(2), self._px(2), 0))
+        px = self._px
+        page = ttk.Frame(tabs, padding=(px(2), px(2), px(2), 0))
+        self.status_page = page
         tabs.add(page, text="采样状态")
+        schedule = ttk.Frame(page)
+        schedule.pack(fill="x", pady=(0, px(8)))
+        ttk.Label(schedule, text="扫描间隔").pack(side="left", padx=(0, px(8)))
+        self.scan_interval_entry = ttk.Entry(schedule, textvariable=self.scan_interval_input, width=6)
+        self.scan_interval_entry.pack(side="left")
+        self.scan_interval_entry.bind("<Return>", self._save_scan_interval)
+        ttk.Label(schedule, text="分钟").pack(side="left", padx=(px(6), px(9)))
+        self.save_scan_interval = ttk.Button(schedule, text="保存间隔", command=self._save_scan_interval,
+                                             style="Quiet.TButton", state="disabled")
+        self.save_scan_interval.pack(side="left", padx=(0, px(10)))
+        self.scan_interval_note = ttk.Label(schedule, textvariable=self.scan_interval_message, style="Muted.TLabel")
+        self.scan_interval_note.pack(side="left")
+        self.scan_interval_input.trace_add("write", self._scan_interval_edited)
+
         detail = ttk.Label(page, textvariable=self.status_detail, style="Muted.TLabel", justify="left")
-        detail.pack(side="bottom", fill="x", pady=(self._px(8), 0))
-        page.bind("<Configure>", lambda event: detail.configure(wraplength=max(200, event.width - self._px(24))))
+        detail.pack(side="bottom", fill="x", pady=(px(8), 0))
+        page.bind("<Configure>", lambda event: detail.configure(wraplength=max(200, event.width - px(24))))
         self.status_table = self._table(page, STATUS_COLUMNS)
         self.status_table.bind("<<TreeviewSelect>>", self._status_selection)
+
+    def _focus_scan_interval(self):
+        self.tabs.select(self.status_page)
+        self.scan_interval_entry.focus_set()
+        self.scan_interval_entry.selection_range(0, tk.END)
+
+    def _scan_interval_edited(self, *_):
+        dirty = self.scan_interval_input.get().strip() != str(self.scan_interval_minutes)
+        self.save_scan_interval.configure(state="normal" if dirty else "disabled")
+        self.scan_interval_message.set("")
+
+    def _save_scan_interval(self, _=None):
+        try:
+            minutes = self.api.set_scan_interval_minutes(self.scan_interval_input.get())
+        except ValueError as exc:
+            self.scan_interval_note.configure(style="InlineError.TLabel")
+            self.scan_interval_message.set(str(exc))
+        except Exception as exc:
+            self.scan_interval_note.configure(style="InlineError.TLabel")
+            self.scan_interval_message.set(f"保存失败 · {exc}")
+        else:
+            self.scan_interval_minutes = minutes
+            self.scan_interval_input.set(str(minutes))
+            self.scan_interval_label.set(f"间隔 {minutes} 分钟")
+            self.scan_interval_note.configure(style="Muted.TLabel")
+            self.scan_interval_message.set("已保存")
+            self._update_refresh_schedule()
+        return "break"
 
     def _build_alerts(self, tabs):
         px = self._px
@@ -1477,6 +1526,7 @@ class DesktopMonitor:
         self.platform_refresh_requested = False
         self.last_started = monotonic()
         self.refresh_button.configure(state="disabled", text="采样中…")
+        self.next_refresh.set("正在采样")
         self._show_activity("正在采样…", ACCENT)
         Thread(target=self._refresh_worker, daemon=True).start()
 
@@ -1536,18 +1586,29 @@ class DesktopMonitor:
                     self._show_activity(f"读取本地报价失败 · {exc}", ERROR)
         if self.alert_table.winfo_ismapped() and monotonic() - self.last_alert_poll >= 3:
             self._reload_alerts(reload_settings=False)
+        self._update_refresh_schedule()
+        self.window.after(200, self._tick)
+
+    def _update_refresh_schedule(self):
         if self.refreshing:
-            self.next_refresh.set("正在采样")
+            text = "正在采样"
         elif not self.automatic.get():
-            self.next_refresh.set("自动刷新已暂停")
-        elif self.last_started is not None:
-            remaining = REFRESH_SECONDS - (monotonic() - self.last_started)
+            text = "自动刷新已暂停"
+        elif self.last_started is None:
+            text = "等待首次采样"
+        else:
+            remaining = self.scan_interval_minutes * 60 - (monotonic() - self.last_started)
             if remaining <= 0:
                 self._start_refresh()
-            else:
-                minutes, seconds = divmod(ceil(remaining), 60)
-                self.next_refresh.set(f"距下次刷新 {minutes:02d}:{seconds:02d}")
-        self.window.after(200, self._tick)
+                return
+            minutes, seconds = divmod(ceil(remaining), 60)
+            hours, minutes = divmod(minutes, 60)
+            countdown = f"{minutes:02d}:{seconds:02d}"
+            if hours:
+                countdown = f"{hours:02d}:{countdown}"
+            text = f"距下次刷新 {countdown}"
+        if self.next_refresh.get() != text:
+            self.next_refresh.set(text)
 
 
 def run(api):

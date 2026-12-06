@@ -38,6 +38,24 @@ class QuoteRoundTests(unittest.TestCase):
         with self.monitor.connect() as db:
             self.monitor._finish_quote_round(db, revision, self.now)
 
+    def test_scan_schedule_upgrades_existing_database_and_persists_user_choice(self):
+        revision = self.monitor._begin_quote_round()
+        self.monitor._record(FIRST, "A", [offer("G1001")], [], quote_revision=revision)
+        self.finish(revision)
+        with self.monitor.connect() as db:
+            db.execute("DROP TABLE scan_schedule")
+        upgraded = self.new_monitor()
+        self.assertEqual(upgraded.scan_interval_minutes(), 30)
+        self.assertTrue(upgraded.platform_16688_enabled())
+        self.assertEqual(len(upgraded.latest_round()[1]), 1)
+        for minutes in (1, 1440, " 45 "):
+            self.assertEqual(upgraded.set_scan_interval_minutes(minutes), int(minutes))
+        self.assertEqual(self.new_monitor().scan_interval_minutes(), 45)
+        for invalid in (0, -1, 1441, True, 1.5, "1.5", "", None):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                upgraded.set_scan_interval_minutes(invalid)
+        self.assertEqual(upgraded.scan_interval_minutes(), 45)
+
     def test_only_this_round_with_real_sample_time_and_history(self):
         self.assertEqual(self.monitor.latest_round(), (None, []))
         revision = self.monitor._begin_quote_round()

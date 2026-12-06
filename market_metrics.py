@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from math import gcd
 
 from catalog_rules import TIER_LABELS
 import mail_delivery
@@ -268,17 +269,23 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences, 
         mail_delivery.queue_alert(db, event.lastrowid, revision, key, inventory_offer_id, price_offer_id)
 
 
-def _minimum_bucket(db, timestamp):
-    start = int(timestamp) // REFRESH_SECONDS * REFRESH_SECONDS
-    # After an upgrade, the first five-minute interval can contain legacy points.
-    # Place the new point after that history so it cannot replace an older minimum.
-    previous = db.execute("""SELECT MAX(bucket) FROM market_minimums
-        WHERE cadence_seconds=? AND bucket>=? AND bucket<?""",
-        (LEGACY_BUCKET_SECONDS, start, start + REFRESH_SECONDS)).fetchone()[0]
-    return start if previous is None else previous + 1
+def trend_bucket_width(cadence_seconds):
+    # Bound grouping to five minutes without shifting consecutive scans into uneven bins.
+    return cadence_seconds if cadence_seconds <= REFRESH_SECONDS else gcd(cadence_seconds, REFRESH_SECONDS)
 
 
-def finish_round(db, rows, now):
+def _minimum_bucket(db, timestamp, cadence_seconds):
+    width = trend_bucket_width(cadence_seconds)
+    start = int(timestamp) // width * width
+    previous = db.execute("""SELECT bucket,cadence_seconds FROM market_minimums
+        WHERE bucket>=? AND bucket<? ORDER BY bucket DESC LIMIT 1""", (start, start + width)).fetchone()
+    if previous is None:
+        return start
+    # Preserve a point written at a different cadence, including older installations.
+    return previous["bucket"] + (previous["cadence_seconds"] != cadence_seconds)
+
+
+def finish_round(db, rows, now, *, cadence_seconds=REFRESH_SECONDS):
     """Record one completed refresh in the caller's database transaction."""
     timestamp = now.timestamp()
     updated = db.execute("""UPDATE market_round SET revision=revision+1,observed_at=?
@@ -288,7 +295,7 @@ def finish_round(db, rows, now):
     revision = db.execute("SELECT revision FROM market_round WHERE id=1").fetchone()[0]
     preferences = alert_preferences_by_tier(db)
     email_enabled = mail_delivery.enabled(db)
-    bucket = _minimum_bucket(db, timestamp)
+    bucket = _minimum_bucket(db, timestamp, cadence_seconds)
     cutoff = timestamp - HISTORY_SECONDS
     db.execute("DELETE FROM market_minimums WHERE observed_at<?", (cutoff,))
     db.execute("DELETE FROM market_alerts WHERE event_at<?", (cutoff,))
@@ -351,7 +358,7 @@ def finish_round(db, rows, now):
                 (tier,metric,bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds,variant)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (tier, metric, bucket, format(rank[0], ".2f"), *_metadata(row), timestamp, qualifier,
-                 REFRESH_SECONDS, row.get("variant") or ""))
+                 cadence_seconds, row.get("variant") or ""))
     trend_history.save_round(db, revision, bucket, timestamp, archive, cutoff)
 
 

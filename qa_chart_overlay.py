@@ -141,6 +141,41 @@ class TrendDashboardTests(unittest.TestCase):
         self.assertEqual(line_x("series-3"), [[self.view._x(BASE + offset) for offset in (1200, 1500)]])
         self.assertEqual(line_x("series-gap-3"), [[self.view._x(BASE + offset) for offset in (600, 1200)]])
 
+    def test_half_hour_series_marks_missing_round_and_connects_consecutive_rounds(self):
+        self.rows[(4, "total")] = [dict(quote(4, minute, price), cadence_seconds=1800)
+                                    for minute, price in ((-85, 85), (-55, 90), (5, 95), (35, 100))]
+        self.view.range_buttons["近 3 小时"].invoke()
+        self.view.readouts[4].selector.invoke()
+
+        first, last = self.canvas.find_withtag("series-4")
+        gap, = self.canvas.find_withtag("series-gap-4")
+        self.assertEqual(self.canvas.coords(first)[::2], [self.view._x(BASE - minute * 60) for minute in (85, 55)])
+        self.assertEqual(self.canvas.coords(last)[::2], [self.view._x(BASE + minute * 60) for minute in (5, 35)])
+        self.assertEqual(self.canvas.coords(gap), self.canvas.coords(first)[-2:] + self.canvas.coords(last)[:2])
+        self.assertTrue(self.canvas.itemcget(gap, "dash"))
+        self.assertEqual(self.view.shared_gaps, [(BASE - 25 * 60, BASE + 5 * 60)])
+
+    def test_shorter_interval_reveals_gap_within_older_long_window(self):
+        self.rows[(4, "total")] = [dict(quote(4, 0, 95), cadence_seconds=1800),
+                                    *(dict(quote(4, minute, 95), cadence_seconds=REFRESH_SECONDS)
+                                      for minute in (5, 15, 20))]
+        self.view.reload()
+        self.view.readouts[4].selector.invoke()
+
+        self.assertTrue(self.canvas.find_withtag("series-gap-4"))
+        self.assertEqual(self.view.shared_gaps, [(BASE + 10 * 60, BASE + 15 * 60)])
+
+    def test_seven_minute_interval_allows_single_bucket_completion_shift(self):
+        consecutive = (-30, -23, -15, -8)
+        self.rows[(4, "total")] = [dict(quote(4, minute, 95), cadence_seconds=420)
+                                    for minute in (*consecutive, 6)]
+        self.view.reload()
+        self.view.readouts[4].selector.invoke()
+
+        line, = self.canvas.find_withtag("series-4")
+        self.assertEqual(self.canvas.coords(line)[::2], [self.view._x(BASE + minute * 60) for minute in consecutive])
+        self.assertEqual(self.view.shared_gaps, [(BASE - 60, BASE + 6 * 60)])
+
     def test_four_curves_join_real_endpoints_and_leave_gap_without_quotes(self):
         minutes = (-45, -43, 15, 17)
         for tier in chart.SERIES:

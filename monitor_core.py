@@ -32,6 +32,8 @@ STORE = "店铺"
 PORTABLE = "常用清单"
 BEIJING = timezone(timedelta(hours=8))
 SCAN_WORKERS = 6
+DEFAULT_SCAN_MINUTES = 30
+MAX_SCAN_MINUTES = 24 * 60
 HOST_16688 = urlsplit(BASE_16688).hostname
 VISIBLE_PLATFORM = """(o.is_16688=0 OR EXISTS (
     SELECT 1 FROM platform_options WHERE host=? AND enabled=1))"""
@@ -163,6 +165,12 @@ class Monitor:
                 CREATE TABLE IF NOT EXISTS quote_round_offers(offer_id INTEGER PRIMARY KEY);
             """)
             db.execute("BEGIN IMMEDIATE")
+            db.execute(f"""CREATE TABLE IF NOT EXISTS scan_schedule(
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                interval_minutes INTEGER NOT NULL CHECK(typeof(interval_minutes)='integer'
+                    AND interval_minutes BETWEEN 1 AND {MAX_SCAN_MINUTES}))""")
+            db.execute("INSERT OR IGNORE INTO scan_schedule(id,interval_minutes) VALUES(1,?)",
+                       (DEFAULT_SCAN_MINUTES,))
             if "switch_revision" not in {row[1] for row in db.execute("PRAGMA table_info(platform_options)")}:
                 db.execute("ALTER TABLE platform_options ADD COLUMN switch_revision INTEGER NOT NULL DEFAULT 0")
             if "platform_16688_revision" not in {row[1] for row in db.execute("PRAGMA table_info(quote_round)")}:
@@ -319,6 +327,24 @@ class Monitor:
                 yield db
         finally:
             db.close()
+
+    def scan_interval_minutes(self, db=None):
+        if db is None:
+            with self.connect() as connection:
+                return self.scan_interval_minutes(connection)
+        return db.execute("SELECT interval_minutes FROM scan_schedule WHERE id=1").fetchone()[0]
+
+    def set_scan_interval_minutes(self, value):
+        if isinstance(value, str) and value.strip().isdecimal():
+            try:
+                value = int(value.strip())
+            except ValueError:
+                pass
+        if type(value) is not int or not 1 <= value <= MAX_SCAN_MINUTES:
+            raise ValueError(f"扫描间隔请输入 1 到 {MAX_SCAN_MINUTES} 之间的整数分钟。")
+        with self.connect() as db:
+            db.execute("UPDATE scan_schedule SET interval_minutes=? WHERE id=1", (value,))
+        return value
 
     def platform_16688_enabled(self, db=None, *, quote_revision=None):
         if db is None:
@@ -1052,7 +1078,8 @@ class Monitor:
                 rows = [r for r in observed if r["scope"] not in paused and
                         (allow_16688 or not is_16688_offer(r)) and product_filter.key_for(r) not in excluded]
                 decisions = {}
-                market_metrics.finish_round(db, list(self._qualified(rows, now, decisions)), now)
+                market_metrics.finish_round(db, list(self._qualified(rows, now, decisions)), now,
+                                            cadence_seconds=self.scan_interval_minutes(db) * 60)
                 db.execute("DELETE FROM last_comparison")
                 db.executemany("INSERT INTO last_comparison VALUES(?,?,?,?,?,?)",
                     [(offer_id, *result, now.strftime("%Y-%m-%d %H:%M:%S")) for offer_id,result in decisions.items()])
