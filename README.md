@@ -8,6 +8,7 @@
 
 - **比较四类价格。** 首页可同图比较头车、二车、三车和 Plus，也可单看一类。默认看近 10 小时，可切换近 1、3、6、24 小时、当天，以及近 2、3、4、5、7、14 天。实线连接连续采样；中途缺少记录时，虚线连接前后两次实际报价。移到缺档处可见「暂无记录」。Plus 历史从升级后的第一次实际采样开始。仅出售短信验证或优惠资格的商品不计入 Plus 最低价。
 - **从趋势找到商品。** 移到采样点可看价格和店铺，双击可打开商品。总价按单件价乘最低起购量计算。每小时估价按采样时的起购总价除以剩余可用小时计算。仅标质保时长的报价保留总价。
+- **过滤无关商品。** 监控会排除单卖短信验证码、接码或取号的商品，Plus 比价也会排除明确标为「纯付」的付款码。在本轮报价或趋势图的实际报价点上右键选择「拉黑商品」，即可屏蔽同一商品链接和规格的店铺与 PriceAI 报价。在「本轮报价」→「商品黑名单」可恢复。
 - **查看本轮报价。** 新一轮开始时清空报价表，店铺和 PriceAI 返回后陆续填入本轮数据。整轮结束时更新趋势和提醒。商品更新时间按来源提供的时间显示，与本机采样时间、PriceAI 记录时间分列。来源未提供更新时间时留有明确提示。
 - **设置四套到价提醒。** 在「到价提醒」里分别设置四类商品的起购总价门槛、是否含等于、是否启用。升级会沿用原有金额、比较方式和开关作为四类的初始值。整轮重新核实库存和有效期后，再按对应类别判断。持续同价只提醒一次，补货或降价可再次触发。
 - **通过邮件接收。** 每轮刷新结束后，有新提醒时只发一封邮件，汇总头车、二车、三车和 Plus 的达标商品、起购总价、店铺及链接。在「到价提醒」→「邮件设置」填写收发件地址和 SMTP 授权码，可测试并启用邮件。QQ 邮箱默认使用 `smtp.qq.com`、465 端口和 SSL/TLS。[QQ 邮箱授权说明](https://docs.cloudbase.net/authentication-v2/method/email-login)
@@ -35,7 +36,7 @@ py -3.12 -m unittest discover -s . -p "qa*.py"
 构建脚本从本机 64 位 CPython 3.12 复制所需运行时，并使用系统 .NET Framework 的 C# 编译器生成启动器。选择一个尚未存在的输出目录。以下命令在仓库根目录执行。
 
 ```powershell
-py -3.12 build_portable.py --destination dist-win64 main.py catalog_rules.py email_settings_view.py mail_delivery.py market_metrics.py monitor_core.py monitor_ui.py portable_shops.py price_history_view.py price_source.py public_fetch.py shop_catalog.py shop_import.py smooth_chart.py trend_view.py windows_alerts.py
+py -3.12 build_portable.py --destination dist-win64 main.py catalog_rules.py email_settings_view.py mail_delivery.py market_metrics.py monitor_core.py monitor_ui.py portable_shops.py price_history_view.py price_source.py product_filter.py public_fetch.py shop_catalog.py shop_import.py smooth_chart.py trend_history.py trend_view.py windows_alerts.py
 Copy-Item -LiteralPath '使用说明.txt' -Destination 'dist-win64'
 Compress-Archive -Path 'dist-win64/*' -DestinationPath 'TeamShopPriceMonitor-Windows-x64.zip'
 ```

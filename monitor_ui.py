@@ -98,6 +98,12 @@ ALERT_COLUMNS = (
     ("reason", "原因", 113, "w"),
     ("source", "来源", 60, "center"),
 )
+BLOCKLIST_COLUMNS = (
+    ("title", "商品", 230, "w"),
+    ("variant", "范围", 105, "w"),
+    ("shop", "店铺", 100, "w"),
+    ("blocked_at", "拉黑时间（北京）", 145, "center"),
+)
 
 
 def _stock_label(stock):
@@ -214,6 +220,9 @@ class DesktopMonitor:
         self.shop_rows = {}
         self.status_rows = {}
         self.alert_rows = {}
+        self.blocklist_rows = {}
+        self.blocklist_dialog = None
+        self.blocklist_busy = False
         self.sort_column = "total_price"
         self.sort_descending = False
         self.automatic = tk.BooleanVar(window, value=True)
@@ -422,7 +431,8 @@ class DesktopMonitor:
         self.tabs = tabs
         tabs.pack(fill="both", expand=True)
         self.trend = TrendView(tabs, lambda tier, metric: self.api.trend(tier, metric),
-                               self._px, self._open_url, self._show_trend_quotes)
+                               self._px, self._open_url, self._show_trend_quotes,
+                               block_offer=self._confirm_block_offer)
         tabs.add(self.trend, text="趋势概览")
         self._build_quotes(tabs)
         self.history_page = PriceHistoryView(tabs, self.api, self._px, self._open_url)
@@ -574,6 +584,9 @@ class DesktopMonitor:
         self.open_quote.pack(side="right")
         self.open_history = ttk.Button(tools, text="价格历史", command=self._show_history)
         self.open_history.pack(side="right", padx=(0, px(6)))
+        self.block_quote = ttk.Button(tools, text="拉黑商品", command=lambda: self._confirm_block_offer(
+            self._selected(self.quote_table, self.quote_rows)))
+        self.block_quote.pack(side="right", padx=(0, px(6)))
         title = ttk.Label(detail_card, textvariable=self.quote_selected_title, justify="left",
                           style="Section.TLabel", width=1)
         title.grid(row=0, column=0, sticky="ew")
@@ -585,14 +598,20 @@ class DesktopMonitor:
             details.configure(wraplength=max(px(155), event.width - px(26)))
 
         detail_card.bind("<Configure>", fit_details)
-        ttk.Label(page, textvariable=self.quote_count, style="Muted.TLabel").pack(
-            side="bottom", anchor="e", pady=(px(7), 0))
+        quote_footer = ttk.Frame(page)
+        quote_footer.pack(side="bottom", fill="x", pady=(px(7), 0))
+        self.blocklist_button = ttk.Button(quote_footer, text="商品黑名单", style="Quiet.TButton",
+                                          command=self._show_blocklist)
+        self.blocklist_button.pack(side="left")
+        ttk.Label(quote_footer, textvariable=self.quote_count, style="Muted.TLabel").pack(side="right")
         self.quote_table = self._table(page, QUOTE_COLUMNS)
         self.quote_table.column("title", stretch=False)
         self.quote_table.bind("<Configure>", self._fit_quote_columns)
         self.quote_table.bind("<<TreeviewSelect>>", self._quote_selection)
         self.quote_table.bind("<Double-Button-1>", lambda event: self._open_row(event, self.quote_table, self.quote_rows))
         self.quote_table.bind("<Return>", lambda event: self._open_row(event, self.quote_table, self.quote_rows))
+        self.quote_menu = tk.Menu(self.quote_table, tearoff=False)
+        self.quote_table.bind("<Button-3>", self._quote_context_menu)
         self._update_sort_headings()
         self._quote_selection()
 
@@ -1104,6 +1123,8 @@ class DesktopMonitor:
         row = self._selected(self.quote_table, self.quote_rows)
         self.open_quote.configure(state="normal" if row and row.get("url") else "disabled")
         self.open_history.configure(state="normal" if row else "disabled")
+        self.block_quote.configure(state="normal" if row and row.get("url") and not self.blocklist_busy
+                                   else "disabled")
         if not row:
             self.quote_selected_title.set("选择一条报价")
             self.quote_trend_detail.set("")
@@ -1128,6 +1149,148 @@ class DesktopMonitor:
                 duration = f"{hours} 小时 {minutes:02d} 分" if hours else f"{minutes} 分钟"
             total = f"剩余 {duration} · {total}"
         self.quote_trend_detail.set("    ".join(updated) + f"\n{total}\n{hourly}")
+
+    def _quote_context_menu(self, event):
+        item = self.quote_table.identify_row(event.y)
+        row = self.quote_rows.get(item)
+        if not row or not row.get("url"):
+            return
+        self.quote_table.selection_set(item)
+        self.quote_table.focus(item)
+        menu = self.quote_menu
+        menu.delete(0, "end")
+        menu.add_command(label="打开商品", command=lambda: self._open_url(row["url"]))
+        menu.add_command(label="价格历史", command=self._show_history)
+        menu.add_separator()
+        menu.add_command(label="拉黑商品", command=lambda: self._confirm_block_offer(row),
+                         state="disabled" if self.blocklist_busy else "normal")
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _confirm_block_offer(self, row):
+        if not row or not row.get("url") or self.blocklist_busy:
+            return
+        title = " ".join(str(row.get("title") or row["url"]).split())[:150]
+        shop = " ".join(str(row.get("shop") or "").split())[:70]
+        item = f"{shop} · {title}" if shop else title
+        scope = "此规格" if row.get("variant") else "此商品"
+        confirmed = messagebox.askyesno(
+            "拉黑商品",
+            f"{item}\n\n拉黑{scope}后，它会从报价、趋势和提醒中排除。可在「商品黑名单」中恢复。",
+            parent=self.window, default="no",
+        )
+        if confirmed:
+            self._change_blocklist(row, blocked=True)
+
+    def _show_blocklist(self):
+        if self.blocklist_dialog is not None and self.blocklist_dialog.winfo_exists():
+            self.blocklist_dialog.deiconify()
+            self.blocklist_dialog.lift()
+            self._reload_blocklist()
+            return
+        px = self._px
+        dialog = tk.Toplevel(self.window)
+        self.blocklist_dialog = dialog
+        dialog.title("商品黑名单")
+        dialog.transient(self.window)
+        dialog.configure(background=BACKGROUND)
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        screen_width, screen_height = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+        dialog.minsize(min(px(525), int(screen_width * .92)), min(px(290), int(screen_height * .82)))
+        dialog.geometry(f"{min(px(710), int(screen_width * .92))}x{min(px(420), int(screen_height * .82))}")
+        area = ttk.Frame(dialog, padding=px(15))
+        area.pack(fill="both", expand=True)
+        ttk.Label(area, text="商品黑名单", style="PageHeading.TLabel").pack(anchor="w", pady=(0, px(9)))
+        footer = ttk.Frame(area)
+        footer.pack(side="bottom", fill="x", pady=(px(9), 0))
+        ttk.Button(footer, text="关闭", command=dialog.destroy).pack(side="right")
+        self.restore_offer_button = ttk.Button(
+            footer, text="恢复商品", style="Accent.TButton", command=self._restore_blocked_offer, state="disabled")
+        self.restore_offer_button.pack(side="right", padx=(0, px(6)))
+        self.blocklist_summary = tk.StringVar(dialog)
+        ttk.Label(footer, textvariable=self.blocklist_summary, style="Muted.TLabel").pack(side="left")
+        self.blocklist_table = self._table(area, BLOCKLIST_COLUMNS)
+        self.blocklist_table.configure(style="Compact.Treeview")
+        self.blocklist_table.bind("<<TreeviewSelect>>", self._blocklist_selection)
+        self._reload_blocklist()
+
+    def _reload_blocklist(self):
+        if self.blocklist_dialog is None or not self.blocklist_dialog.winfo_exists():
+            return
+        try:
+            rows = self.api.blocked_offers()
+        except Exception:
+            self.blocklist_table.delete(*self.blocklist_table.get_children())
+            self.blocklist_rows = {}
+            self.blocklist_summary.set("读取商品黑名单失败")
+            self._blocklist_selection()
+            return
+
+        def key(row):
+            return row["url"], row.get("variant") or ""
+
+        def values(row):
+            raw_time = row.get("blocked_at")
+            timestamp = beijing_time(raw_time)
+            scope = f"规格 {row['variant']}" if row.get("variant") else "整件商品"
+            return (row.get("title") or row["url"], scope,
+                    row.get("shop") or "—", timestamp.strftime("%Y-%m-%d %H:%M:%S") if timestamp else raw_time or "—")
+
+        selected = self._selected(self.blocklist_table, self.blocklist_rows)
+        self.blocklist_rows = self._update_table(self.blocklist_table, rows, key(selected) if selected else None,
+                                                key, values)
+        self.blocklist_summary.set(f"共 {len(rows)} 项" if rows else "黑名单为空")
+        self._blocklist_selection()
+
+    def _blocklist_selection(self, _=None):
+        row = self._selected(self.blocklist_table, self.blocklist_rows)
+        self.restore_offer_button.configure(state="normal" if row and not self.blocklist_busy else "disabled")
+
+    def _restore_blocked_offer(self):
+        row = self._selected(self.blocklist_table, self.blocklist_rows)
+        if row:
+            self._change_blocklist(row, blocked=False)
+
+    def _change_blocklist(self, row, *, blocked):
+        if self.blocklist_busy:
+            return
+        self.blocklist_busy = True
+        self._quote_selection()
+        if self.blocklist_dialog is not None and self.blocklist_dialog.winfo_exists():
+            self._blocklist_selection()
+        self._show_activity("正在保存商品黑名单…", ACCENT)
+        Thread(target=self._save_blocklist_worker, args=(row, blocked), daemon=True).start()
+
+    def _save_blocklist_worker(self, row, blocked):
+        try:
+            self.api.set_offer_blocked(row, blocked=blocked)
+        except Exception as exc:
+            self.events.put(("blocklist_error", str(exc)))
+        else:
+            self.events.put(("blocklist_saved", blocked))
+
+    def _finish_blocklist(self, kind, result):
+        self.blocklist_busy = False
+        self._quote_selection()
+        self._reload_blocklist()
+        if kind == "blocklist_error":
+            self._show_activity(f"保存商品黑名单失败 · {result}", ERROR)
+            if self.blocklist_dialog is not None and self.blocklist_dialog.winfo_exists():
+                messagebox.showerror("保存商品黑名单失败", result, parent=self.blocklist_dialog)
+            return
+        self.trend.reload()
+        try:
+            self._reload_quotes()
+        except Exception as exc:
+            self._show_activity(f"黑名单已保存 · 读取报价失败 · {exc}", ERROR)
+            return
+        if self.tabs.select() == str(self.history_page):
+            self.history_page.reload(reset=False)
+        self._reload_alerts(reload_settings=False)
+        self._show_activity("商品已拉黑 · 可从黑名单恢复" if result else "已解除此条拉黑", ACCENT)
 
     def _shop_selection(self, _=None):
         row = self._selected(self.shop_table, self.shop_rows)
@@ -1246,6 +1409,9 @@ class DesktopMonitor:
                     continue
                 if kind in ("alert_settings_error", "alert_settings_saved"):
                     self._finish_alert_preferences(kind, message)
+                    continue
+                if kind in ("blocklist_error", "blocklist_saved"):
+                    self._finish_blocklist(kind, message)
                     continue
                 self._show_activity(message, ERROR if kind == "refresh_error" else ACCENT)
                 if kind in ("done", "refresh_error"):

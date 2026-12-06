@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 
-from catalog_rules import PLUS_TIER, pricing_window, tier_for
+from catalog_rules import PLUS_TIER, is_verification_service, pricing_window, tier_for
 
 
 PLATFORM_16688 = {
@@ -186,7 +186,7 @@ def _payload(fetch, url, data):
 def _offer(item, name, shop_url, url, count, status, minimum, context="", *, allow_unpriced=False):
     title = _title(item.get("name"))
     price = _number(item.get("price"))
-    if not title or not url or (price is None and not allow_unpriced):
+    if not title or not url or (price is None and not allow_unpriced and not is_verification_service(title)):
         return None
     minimum = _number(minimum) or 1
     result = {
@@ -266,8 +266,12 @@ def _catalog_16688(url, product_url, name, fetch):
         except (RuntimeError, OSError, ValueError) as exc:
             notes.append(f"商品日期读取暂停，{exc}")
             break
-        if (detail.get("goods_no") == goods_no and str(detail.get("shop_no")).upper() == shop_no
-                and _title(detail.get("name")) == row["title"]):
+        if detail.get("goods_no") != goods_no or str(detail.get("shop_no")).upper() != shop_no:
+            continue
+        detail_title = _title(detail.get("name"))
+        if is_verification_service(detail_title):
+            offers[goods_no] = _offer_16688(detail, row["shop"], shop_url, row["url"], allow_unpriced=True)
+        elif detail_title == row["title"]:
             if timestamp := _listed_at(detail.get("create_time")):
                 row["listed_at"] = timestamp
             if timestamp := _item_updated_at(detail):
@@ -604,6 +608,8 @@ def confirm_product(quote, fetch):
         return None, "原店详情读取失败，" + _title(error)[:180]
     if row is None:
         return None, "原店详情未确认同一商品或规格"
+    if is_verification_service(row["title"]):
+        return row, "原店商品为短信验证码或接码服务"
     if row["title"] != title:
         return None, "原店商品标题已变化"
     if row["price"] is None and row["stock"] is None:

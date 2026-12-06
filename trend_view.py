@@ -200,12 +200,13 @@ class _PriceCard:
 
 
 class TrendView(ttk.Frame):
-    def __init__(self, parent, query, px, open_url, show_quotes=None):
+    def __init__(self, parent, query, px, open_url, show_quotes=None, *, block_offer=None):
         super().__init__(parent, style="Trend.TFrame", padding=(px(12), px(9), px(12), px(8)))
         self.query = query
         self.px = px
         self.open_url = open_url
         self.show_quotes = show_quotes
+        self.block_offer = block_offer
         self.axis_font = font.nametofont("TkDefaultFont")
         self.heading_font = self.axis_font.copy()
         self.heading_font.configure(weight="bold")
@@ -263,6 +264,8 @@ class TrendView(ttk.Frame):
         self.canvas.bind("<B1-Motion>", self._pan)
         self.canvas.bind("<ButtonRelease-1>", self._stop_pan)
         self.canvas.bind("<Double-Button-1>", self._open_point)
+        if self.block_offer is not None:
+            self.canvas.bind("<Button-3>", self._block_point)
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.canvas.bind("<Button-4>", self._wheel)
         self.canvas.bind("<Button-5>", self._wheel)
@@ -635,7 +638,10 @@ class TrendView(ttk.Frame):
             hints.append("点线为目标价")
         hints.append("点击价格卡可聚焦曲线")
         if prices:
-            hints.extend(("滚轮缩放", "双击数据点打开商品"))
+            hints.append("双击数据点打开商品")
+            if self.block_offer is not None:
+                hints.append("右键数据点拉黑商品")
+            hints.append("滚轮缩放")
         while len(hints) > 1 and self.detail_font.measure("  ·  ".join(hints)) > width - self.px(34):
             hints.pop()
         self.caption.set("  ·  ".join(hints))
@@ -740,8 +746,7 @@ class TrendView(ttk.Frame):
             for tier, segments in segments_by_tier.items()
         }
         for tier, pairs in bridges.items():
-            self.series_gaps[tier] = [(_sample_window(first)[1], _sample_window(last)[0])
-                                     for first, last in pairs]
+            self.series_gaps[tier] = [(first[0], last[0]) for first, last in pairs]
             for pair in pairs:
                 self._line(self.canvas, tier, self._screen_path(pair), width=1.4, gap=True,
                            tags=("series-gap", f"series-gap-{tier}"))
@@ -977,45 +982,69 @@ class TrendView(ttk.Frame):
         dy = max(2 * pad, min(self.plot_bounds[1] + px(11), canvas.winfo_height() - bottom - 2 * pad))
         canvas.move("tooltip", dx, dy)
 
-    def _open_point(self, event):
+    def _point_choices(self, event, radius):
         if not self.plot_bounds or not self.visible_times:
-            return
+            return []
         left, top, right, bottom = self.plot_bounds
-        radius = self.px(14)
         if not (left - radius <= event.x <= right + radius and top - radius <= event.y <= bottom + radius):
-            return
+            return []
         start, end = self.visible_range
         scale = (end - start) / (right - left)
         moment = self._timestamp_at_x(event.x)
         begin = bisect_left(self.visible_times, moment - radius * scale)
         stop = bisect_right(self.visible_times, moment + radius * scale)
-        nearby = []
+        nearby, active = [], self._active_tiers()
         for bucket in self.visible_times[begin:stop]:
-            for tier in self._active_tiers():
+            hit_sample = self._hits_sample_x(event.x, bucket)
+            for tier in active:
                 point = self.series_data[tier].get(bucket)
                 if point and point[2].get("url"):
-                    if _in_gap(self.series_gaps.get(tier, ()), moment) and not self._hits_sample_x(event.x, bucket):
+                    if not hit_sample and _in_gap(self.series_gaps.get(tier, ()), moment):
                         continue
                     distance = hypot(event.x - self._x(bucket), event.y - self._y(point[1]))
                     if distance <= radius:
                         nearby.append((distance, bucket, tier, point))
         if not nearby:
-            return
+            return []
         nearby.sort()
-        distance, bucket, _, point = nearby[0]
-        same_moment = [item for item in nearby if item[1] == bucket and item[0] - distance <= self.px(4)]
-        if len(same_moment) == 1:
-            self.open_url(point[2]["url"])
-            return
+        closest, sample_time, _, _ = nearby[0]
+        return [(tier, point) for distance, bucket, tier, point in nearby
+                if bucket == sample_time and distance - closest <= self.px(4)]
+
+    def _show_point_menu(self, event, actions):
         if self.point_menu is None:
             self.point_menu = tk.Menu(self, tearoff=False)
         else:
             self.point_menu.delete(0, "end")
         menu = self.point_menu
-        for _, _, tier, point in same_moment:
-            menu.add_command(label=f"打开{SERIES[tier]['label']}商品 · {self._amount(point[1])}",
-                             command=lambda url=point[2]["url"]: self.open_url(url))
+        for label, command in actions:
+            menu.add_command(label=label, command=command)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+    def _open_point(self, event):
+        choices = self._point_choices(event, self.px(14))
+        if len(choices) == 1:
+            self.open_url(choices[0][1][2]["url"])
+        elif choices:
+            actions = [(f"打开{SERIES[tier]['label']}商品 · {self._amount(point[1])}",
+                        lambda url=point[2]["url"]: self.open_url(url))
+                       for tier, point in choices]
+            self._show_point_menu(event, actions)
+
+    def _block_point(self, event):
+        if self.block_offer is None:
+            return
+        actions = []
+        for tier, (_, price, row) in self._point_choices(event, self.px(8)):
+            who = " ".join(str(row.get("shop") or row.get("title") or "").split())
+            who = who[:23] + "…" if len(who) > 24 else who
+            label = f"拉黑商品 · {SERIES[tier]['label']} {self._amount(price)}"
+            if who:
+                label += f" · {who}"
+            actions.append((label, lambda offer=dict(row, tier=tier): self.block_offer(offer)))
+        if actions:
+            self._show_point_menu(event, actions)
+            return "break"

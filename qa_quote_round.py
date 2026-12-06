@@ -113,17 +113,19 @@ class QuoteRoundTests(unittest.TestCase):
 
     def test_upgrade_hides_misclassified_plus_without_reusing_its_history(self):
         revision = self.monitor._begin_quote_round()
-        ancillary = offer("G4100", title="ChatGPT Plus 试用 接码服务 1 次")
+        ancillary = offer("G4100", title="【美国专线】OpenAI Plus/Codex 接马｜美国号码短信验证码｜页面手动取号")
+        team_ancillary = offer("G4101", title="5x Team 二车｜只卖短信验证码")
         category_only = offer("G4200", title="笔记本套餐 会员成品号", context="chatgpt-plus")
         team = offer("G4300")
         # Emulate quotes saved before the auxiliary-service exclusions.
-        with patch("monitor_core.tier_for", side_effect=[4, 4, 2]):
-            self.monitor._record(FIRST, "A", [ancillary, category_only, team], [], quote_revision=revision)
+        with patch("monitor_core.tier_for", side_effect=[4, 2, 4, 2]):
+            self.monitor._record(FIRST, "A", [ancillary, team_ancillary, category_only, team], [],
+                                 quote_revision=revision)
         self.finish(revision)
         with self.monitor.connect() as db:
             hidden_id = db.execute("SELECT id FROM offers WHERE url=?", (ancillary["url"],)).fetchone()[0]
             before = [tuple(row) for row in db.execute("SELECT * FROM samples ORDER BY offer_id")]
-            db.execute("PRAGMA user_version=0")
+            db.execute("PRAGMA user_version=1")
 
         resumed = self.new_monitor()
         self.assertCountEqual([row["url"] for row in resumed.latest()], [category_only["url"], team["url"]])
@@ -138,14 +140,47 @@ class QuoteRoundTests(unittest.TestCase):
         self.now += timedelta(minutes=5)
         revision = resumed._begin_quote_round()
         legitimate = offer("G4100", title="ChatGPT Plus 正价代充 30天", price=99)
-        resumed._record(FIRST, "A", [ancillary, legitimate], [], quote_revision=revision)
+        resumed._record(FIRST, "A", [ancillary], [], quote_revision=revision)
+        resumed._record(FIRST, "A", [legitimate], [], quote_revision=revision,
+                        sampled_at=self.now + timedelta(microseconds=1))
         self.finish(revision)
-        with patch("monitor_core.is_non_plus_listing", side_effect=AssertionError("migration already applied")):
+        with patch("product_filter.automatic_exclusion", side_effect=AssertionError("migration already applied")):
             _, [listed] = self.new_monitor().latest_round()
         self.assertEqual((listed["title"], listed["tier"]), (legitimate["title"], 4))
         self.assertNotEqual(listed["id"], hidden_id)
         self.assertEqual([sample["price"] for sample in resumed.history(listed)], ["99.00"])
-        self.assertEqual([sample["price"] for sample in resumed.history({"id": hidden_id})], ["12.00"])
+        self.assertFalse(resumed.history({"id": hidden_id}))
+        with resumed.connect() as db:
+            self.assertEqual(db.execute("SELECT price FROM samples WHERE offer_id=?", (hidden_id,)).fetchone()[0],
+                             "12.00")
+
+    def test_upgrade_backfills_canonical_keys_and_blocking_does_not_cut_history_pages_short(self):
+        revision = self.monitor._begin_quote_round()
+        rows = [
+            offer("G4601", variant="monthly"),
+            offer("G4601", variant="yearly"),
+            offer("G4602"),
+            offer("G4603"),
+        ]
+        self.monitor._record(FIRST, "A", rows, [], quote_revision=revision)
+        self.finish(revision)
+        with self.monitor.connect() as db:
+            db.execute("ALTER TABLE offers DROP COLUMN normalized_product")
+        resumed = self.new_monitor()
+        blocked_url = "https://16688.store/goods/g4601?utm_source=priceai"
+        resumed.set_offer_blocked({"url": blocked_url, "variant": "monthly"})
+        # Put a blocked record ahead of a visible record at the same timestamp.
+        with resumed.connect() as db:
+            db.execute("UPDATE samples SET checked_at='2026-12-04 15:00:01' WHERE offer_id=("
+                       "SELECT id FROM offers WHERE url=? AND variant='monthly')", (rows[0]["url"],))
+        page = resumed.saved_history(limit=2)
+        self.assertEqual(len(page), 2)
+        cursor = (page[-1]["checked_at"], page[-1]["offer_id"])
+        second_page = resumed.saved_history(before=cursor, limit=2)
+        self.assertCountEqual([(row["url"], row["variant"]) for row in page + second_page],
+                              [(rows[1]["url"], "yearly"), (rows[2]["url"], ""), (rows[3]["url"], "")])
+        resumed.set_offer_blocked(resumed.blocked_offers()[0], False)
+        self.assertEqual(resumed.saved_history(limit=1)[0]["variant"], "monthly")
 
     def test_duration_filter_uses_usable_time_only(self):
         revision = self.monitor._begin_quote_round()

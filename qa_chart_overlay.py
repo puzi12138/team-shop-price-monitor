@@ -66,7 +66,10 @@ class TrendDashboardTests(unittest.TestCase):
         self.window = tk.Tk()
         self.window.geometry("1010x650+2+2")
         self.addCleanup(self.window.destroy)
-        self.view = chart.TrendView(self.window, self.query, round, self.launch.append, self.show_quote)
+        self.build_view()
+
+    def build_view(self, **options):
+        self.view = chart.TrendView(self.window, self.query, round, self.launch.append, self.show_quote, **options)
         self.view.pack(fill="both", expand=True)
         self.window.update()
         self.view.reload()
@@ -213,6 +216,35 @@ class TrendDashboardTests(unittest.TestCase):
         self.view.metric.set(chart.HOURLY_LABEL)
         self.view._show_quotes(3)
         self.assertEqual(self.options, [(None, "total"), (2, "total"), (3, "hourly")])
+
+    def test_right_click_only_offers_blocking_for_real_points_and_keeps_variants(self):
+        self.assertFalse(self.canvas.bind("<Button-3>"))
+        blocked = []
+        self.view.destroy()
+        row = self.rows[(3, "total")][0]
+        row["variant"] = "plan:trial"
+        self.build_view(block_offer=blocked.append)
+        menu = MenuStub()
+        event = self.event(0, 14.3)
+        with patch.object(chart.tk, "Menu", return_value=menu):
+            self.canvas.event_generate("<Button-3>", x=round(event.x), y=round(event.y))
+        self.assertEqual(list(menu.items), [
+            "拉黑商品 · 头车 ¥14.30 · 1 号店",
+            "拉黑商品 · 二车 ¥14.30 · 2 号店",
+            "拉黑商品 · 三车 ¥14.30 · 3 号店",
+        ])
+        self.assertFalse(blocked)
+        menu.items["拉黑商品 · 三车 ¥14.30 · 3 号店"]()
+        self.assertEqual(blocked, [dict(row, tier=3)])
+        self.assertIsNot(blocked[0], row)
+
+        self.view.scope.set("三车")
+        self.rows[(3, "total")] = [quote(3, 0, 14.3), quote(3, 4, 14.3)]
+        self.view.reload()
+        with patch.object(self.view, "_show_point_menu") as show:
+            self.view._block_point(self.event(1, 14.3))
+            self.view._block_point(self.event(2, 14.3))
+            show.assert_not_called()
 
     def test_metric_zoom_partial_error_and_narrow_window(self):
         self.view.metric.set(chart.HOURLY_LABEL)

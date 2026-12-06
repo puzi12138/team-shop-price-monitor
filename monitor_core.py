@@ -14,8 +14,9 @@ from math import ceil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from catalog_rules import PLUS_TIER, is_non_plus_listing, pricing_window, tier_for
+from catalog_rules import is_verification_service, pricing_window, tier_for
 import market_metrics
+import product_filter
 from portable_shops import PortableShops
 from price_source import fetch_priceai
 from public_fetch import LDXP_LIMITED_INTERVAL, LDXP_REQUEST_INTERVAL, PublicFetch, platform_host, public_url
@@ -134,6 +135,7 @@ class Monitor:
                     checked_at TEXT, source_time TEXT, listed_at TEXT, source_stale INTEGER,
                     seen INTEGER, change TEXT, min_qty REAL DEFAULT 1,
                     product_updated_at TEXT, observed_change_at TEXT,
+                    normalized_product TEXT,
                     UNIQUE(scope,url,variant,tier));
                 CREATE TABLE IF NOT EXISTS samples(
                     offer_id INTEGER, checked_at TEXT, price TEXT, currency TEXT, stock INTEGER,
@@ -156,14 +158,22 @@ class Monitor:
             for column in ("product_updated_at", "observed_change_at"):
                 if column not in offer_columns:
                     db.execute(f"ALTER TABLE offers ADD COLUMN {column} TEXT")
+            if "normalized_product" not in offer_columns:
+                db.execute("ALTER TABLE offers ADD COLUMN normalized_product TEXT")
+                rows = db.execute("SELECT id,url FROM offers").fetchall()
+                db.executemany("UPDATE offers SET normalized_product=? WHERE id=?",
+                               ((product_key(row["url"]), row["id"]) for row in rows))
             sample_columns = {col[1] for col in db.execute("PRAGMA table_info(samples)")}
             for column in ("total_price", "hourly_price", "product_updated_at", "observed_change_at"):
                 if column not in sample_columns:
                     db.execute(f"ALTER TABLE samples ADD COLUMN {column} TEXT")
             if "observed_change_at" not in sample_columns:
                 self._recover_observed_changes(db)
-            self._uncategorize_legacy_plus(db)
+            migrated = self._uncategorize_excluded_offers(db)
+            product_filter.init_tables(db)
             market_metrics.init_metrics(db)
+            if migrated:
+                market_metrics.cancel_excluded_alerts(db)
             # An inherited live cooldown is evidence of a platform response
             # limit. Expired historical cooldowns do not slow a fresh install.
             active_limit = any(
@@ -179,15 +189,16 @@ class Monitor:
         self._recover_quote_round()
 
     @staticmethod
-    def _uncategorize_legacy_plus(db):
-        if db.execute("PRAGMA user_version").fetchone()[0] >= 1:
-            return
-        # These rows keep their original IDs and samples. A later, genuine Plus
+    def _uncategorize_excluded_offers(db):
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+            return False
+        # These rows keep their original IDs and samples. A later, genuine
         # offer at the same URL and variant gets its own history.
-        rows = db.execute("SELECT id,title FROM offers WHERE tier=?", (PLUS_TIER,)).fetchall()
+        rows = db.execute("SELECT id,tier,title FROM offers WHERE tier IS NOT NULL").fetchall()
         db.executemany("UPDATE offers SET tier=NULL,seen=0 WHERE id=?",
-                       ((row["id"],) for row in rows if is_non_plus_listing(row["title"])))
-        db.execute("PRAGMA user_version=1")
+                       ((row["id"],) for row in rows if product_filter.automatic_exclusion(row)))
+        db.execute("PRAGMA user_version=2")
+        return True
 
     @staticmethod
     def _recover_observed_changes(db):
@@ -390,10 +401,12 @@ class Monitor:
 
     def _record(self, scope, name, rows, notes, seeds=(), failed=False, next_page=None, next_page_size=None,
                 observed=None, supplement=False, portable=False, quote_revision=None, sampled_at=None):
-        moment = (sampled_at or self.clock()).astimezone(BEIJING).replace(microsecond=0)
+        sampled = (sampled_at or self.clock()).astimezone(BEIJING)
+        moment = sampled.replace(microsecond=0)
         checked = moment.strftime("%Y-%m-%d %H:%M:%S")
         source = PRICEAI if scope == PRICEAI else STORE
         count = 0
+        new_exclusions = 0
         with self.connect() as db:
             round_active = quote_revision is not None
             if round_active:
@@ -411,10 +424,13 @@ class Monitor:
                     self._seed(db, seed)
                 except (ValueError, KeyError):
                     continue
+            excluded = product_filter.original_verification_keys(db)
             for row in rows:
                 title = str(row.get("title") or "").strip()
                 tier = tier_for(title, row.get("context") or "")
-                if not tier:
+                original = source == STORE and not failed and not row.get("source_stale")
+                verification = original and not tier and is_verification_service(title)
+                if not tier and not verification:
                     continue
                 try:
                     address = row.get("url") or ""
@@ -425,6 +441,18 @@ class Monitor:
                     continue
                 shop = row.get("shop") or name
                 variant = str(row.get("variant") or "")
+                product = product_key(url)
+                sku = product, variant
+                if original and (verification or sku in excluded):
+                    changed = product_filter.record_original_classification(
+                        db, product, variant, sampled.timestamp(), verification=verification)
+                    if verification:
+                        new_exclusions += changed
+                        excluded.add(sku)
+                    elif changed:
+                        excluded.discard(sku)
+                if sku in excluded:
+                    continue
                 old = db.execute("SELECT * FROM offers WHERE scope=? AND url=? AND variant=? AND tier=?",
                                  (scope, url, variant, tier)).fetchone()
                 stock = row.get("stock")
@@ -453,15 +481,17 @@ class Monitor:
                             event_at = checked
                 observed_change_at = max(event_at or "", old["observed_change_at"] or "") if old else event_at
                 db.execute("""INSERT INTO offers(scope,url,variant,tier,title,price,currency,stock,shop,source,
-                    checked_at,source_time,listed_at,source_stale,seen,change,min_qty,product_updated_at,observed_change_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)
+                    checked_at,source_time,listed_at,source_stale,seen,change,min_qty,product_updated_at,
+                    observed_change_at,normalized_product)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
                     ON CONFLICT(scope,url,variant,tier) DO UPDATE SET title=excluded.title,price=excluded.price,
                     currency=excluded.currency,stock=excluded.stock,shop=excluded.shop,checked_at=excluded.checked_at,
                     source_time=excluded.source_time,listed_at=excluded.listed_at,source_stale=excluded.source_stale,
                     seen=1,change=excluded.change,min_qty=excluded.min_qty,
-                    product_updated_at=excluded.product_updated_at,observed_change_at=excluded.observed_change_at""",
+                    product_updated_at=excluded.product_updated_at,observed_change_at=excluded.observed_change_at,
+                    normalized_product=excluded.normalized_product""",
                     (scope, url, variant, tier, title, price, currency, stock, shop, source, checked, source_time,
-                     listed_at, stale, change, min_qty, product_updated_at, observed_change_at or None))
+                     listed_at, stale, change, min_qty, product_updated_at, observed_change_at or None, product))
                 offer_id = old["id"] if old else db.execute("SELECT last_insert_rowid()").fetchone()[0]
                 if round_active and sample:
                     db.execute("INSERT OR IGNORE INTO quote_round_offers VALUES(?)", (offer_id,))
@@ -474,6 +504,8 @@ class Monitor:
                         total_price,hourly_price,product_updated_at,observed_change_at) VALUES (?,?,?,?,?,?,?,?,?)""",
                                (offer_id, checked, price, currency, stock, total, hourly, product_updated_at, event_at))
                 count += 1
+            if new_exclusions:
+                market_metrics.cancel_excluded_alerts(db)
             prefix = "读取失败" if failed else f"读到 {len(rows)} 条商品，头／二／三车及 Plus {count} 条"
             message = " · ".join([prefix] + [short_message(n) for n in notes if n])
             if supplement:
@@ -550,6 +582,8 @@ class Monitor:
             if str(row.get("variant") or "") != sku[1]:
                 notes.append("店铺详情未确认同一规格")
                 continue
+            if note and is_verification_service(row["title"]):
+                notes.append(f"{q.get('shop') or '商品'}：{note}")
             url = row.get("shop_url") or expected
             scope = (canonical_shop(url) or url.rstrip("/")) if url else ""
             # An unlabelled single-product site can still be checked by its full URL.
@@ -828,7 +862,10 @@ class Monitor:
             cutoff = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
             paused = {s["url"] for s in self.shops() if not s["enabled"]}
             with self.connect() as db:
-                rows = [r for r in observed if r["scope"] not in paused]
+                db.execute("BEGIN IMMEDIATE")
+                excluded = product_filter.original_verification_keys(db)
+                rows = [r for r in observed if r["scope"] not in paused and
+                        product_filter.key_for(r) not in excluded]
                 decisions = {}
                 market_metrics.finish_round(db, list(self._qualified(rows, now, decisions)), now)
                 db.execute("DELETE FROM last_comparison")
@@ -902,6 +939,18 @@ class Monitor:
         with self.connect() as db:
             return market_metrics.alerts(db, tier, self.clock())
 
+    def blocked_offers(self):
+        with self.connect() as db:
+            return product_filter.blocked_rows(db)
+
+    def set_offer_blocked(self, offer, blocked=True):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = product_filter.set_blocked(db, offer, blocked)
+            if blocked:
+                market_metrics.cancel_excluded_alerts(db)
+            return result
+
     def email_preferences(self):
         with self.connect() as db:
             return mail_delivery.preferences(db)
@@ -920,10 +969,10 @@ class Monitor:
 
     def latest(self):
         with self.connect() as db:
-            rows = [dict(r) for r in db.execute("""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
+            rows = [dict(r) for r in db.execute(f"""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
                 c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
                 FROM offers o LEFT JOIN shops s ON o.scope=s.url LEFT JOIN last_comparison c ON c.offer_id=o.id
-                WHERE o.tier IS NOT NULL
+                WHERE {product_filter.CURRENT_OFFER}
                 ORDER BY o.seen DESC, o.checked_at DESC, o.tier, o.shop, o.title""")]
         return self._format_quotes(rows)
 
@@ -936,11 +985,11 @@ class Monitor:
             if state is None:
                 return None, []
             active = state["completed_at"] is None
-            rows = [dict(r) for r in db.execute("""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
+            rows = [dict(r) for r in db.execute(f"""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
                 c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
                 FROM quote_round_offers q JOIN offers o ON o.id=q.offer_id LEFT JOIN shops s ON o.scope=s.url
                 LEFT JOIN last_comparison c ON c.offer_id=o.id AND ?
-                WHERE o.tier IS NOT NULL AND o.seen=1 AND o.source_stale=0
+                WHERE {product_filter.CURRENT_OFFER} AND o.seen=1 AND o.source_stale=0
                 ORDER BY o.checked_at DESC,o.tier,o.shop,o.title""", (not active,))]
         return dict(state), self._format_quotes(rows, table=True, active=active)
 
@@ -987,9 +1036,10 @@ class Monitor:
 
     def history(self, row):
         with self.connect() as db:
-            records = [dict(r) for r in db.execute(
-                """SELECT checked_at,price,currency,stock,total_price,hourly_price,product_updated_at,observed_change_at
-                   FROM samples WHERE offer_id=? ORDER BY checked_at DESC""", (row["id"],))]
+            records = [dict(r) for r in db.execute(f"""SELECT s.checked_at,s.price,s.currency,s.stock,
+                s.total_price,s.hourly_price,s.product_updated_at,s.observed_change_at
+                FROM samples s JOIN offers o ON o.id=s.offer_id
+                WHERE s.offer_id=? AND {product_filter.VISIBLE_OFFER} ORDER BY s.checked_at DESC""", (row["id"],))]
         for r in records:
             r["stock"] = None if r["stock"] is None else bool(r["stock"])
         return records
@@ -999,7 +1049,7 @@ class Monitor:
         """Read a page of saved samples, including products absent from the current round."""
         now = self.clock().astimezone(BEIJING)
         cutoff = now - timedelta(hours=min(hours, market_metrics.HISTORY_SECONDS / 3600))
-        clauses = ["s.checked_at>=?", "o.tier IS NOT NULL"]
+        clauses = ["s.checked_at>=?", product_filter.VISIBLE_OFFER]
         parameters = [cutoff.strftime("%Y-%m-%d %H:%M:%S")]
         if before is not None:
             clauses.append("(s.checked_at,s.offer_id)<(?,?)")
@@ -1022,7 +1072,7 @@ class Monitor:
         # on its samples. An unfiltered page walks the sample time index instead.
         tables = "offers o CROSS JOIN samples s" if tier is not None or source or term else "samples s JOIN offers o"
         where = " AND ".join(clauses)
-        query = f"""SELECT s.offer_id,o.url,o.tier,o.title,o.shop,o.source,
+        query = f"""SELECT s.offer_id,o.url,o.tier,o.variant,o.title,o.shop,o.source,
                     s.checked_at,s.price,s.currency,s.stock,s.total_price,s.hourly_price,
                     s.product_updated_at,s.observed_change_at
                     FROM {tables} ON o.id=s.offer_id WHERE {where}

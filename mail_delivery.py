@@ -19,6 +19,7 @@ import time
 import unicodedata
 
 from catalog_rules import TIER_LABELS, pricing_window
+import product_filter
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -31,6 +32,9 @@ ABANDONED_AFTER = 120
 SERVER_FIELDS = ("sender", "host", "port", "security")
 CONFIG_FIELDS = ("recipient", *SERVER_FIELDS, "enabled", "secret")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+LATEST_ALERT_TITLES = "o.title AS inventory_title,q.title AS quoted_title"
+ALERT_TITLE_JOINS = """LEFT JOIN offers o ON o.id=COALESCE(a.inventory_offer_id,e.inventory_offer_id)
+    LEFT JOIN offers q ON q.id=COALESCE(a.price_offer_id,e.price_offer_id)"""
 
 
 class _Blob(ctypes.Structure):
@@ -200,6 +204,11 @@ def cancel_pending(db, reason, product_key=None, *, other_price=None, tier=None)
     db.execute(f"UPDATE email_delivery SET state='closed',error=? WHERE {where}", values)
 
 
+def cancel_alert(db, alert_id, reason):
+    db.execute("""UPDATE email_delivery SET state='closed',error=?
+        WHERE alert_id=? AND state IN ('pending','claimed')""", (reason, alert_id))
+
+
 def filter_pending(db, tier, qualifies):
     pending = db.execute("""SELECT e.alert_id,a.price FROM email_delivery e
         JOIN market_alerts a ON a.id=e.alert_id WHERE e.state IN ('pending','claimed') AND a.tier=?""",
@@ -311,22 +320,23 @@ def _prepare_batch(connect, revision, config, now_fn, stopped):
             _finish_batch(db, revision, "closed", "邮件设置已变更", now_fn().timestamp())
             return None
         now = now_fn()
-        rows = db.execute("""SELECT a.id,a.tier,a.price,a.title,a.shop,a.source,a.url,a.reason,a.expires_at,
+        rows = db.execute(f"""SELECT a.id,a.product_key,a.tier,a.price,a.title,a.shop,a.source,a.url,a.reason,a.expires_at,
             rules.threshold,rules.inclusive,rules.enabled,s.in_stock,s.price AS current_price,
             e.inventory_offer_id,o.stock AS current_stock,o.seen,o.price AS inventory_price,o.min_qty,
-            o.title AS inventory_title,o.listed_at,o.currency AS inventory_currency,
+            {LATEST_ALERT_TITLES},o.listed_at,o.currency AS inventory_currency,
             q.price AS quoted_price,q.currency AS quoted_currency,q.stock AS quoted_stock,
-            q.seen AS quoted_seen,q.source_stale AS quoted_stale,q.title AS quoted_title
+            q.seen AS quoted_seen,q.source_stale AS quoted_stale
             FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id
             JOIN market_alert_rules rules ON rules.tier=a.tier
             LEFT JOIN market_alert_state s ON s.product_key=a.product_key
-            LEFT JOIN offers o ON o.id=e.inventory_offer_id
-            LEFT JOIN offers q ON q.id=e.price_offer_id
+            {ALERT_TITLE_JOINS}
             WHERE e.state='claimed' AND e.attempted_round=? AND e.confirmed_round=?
             ORDER BY a.tier,CAST(a.price AS REAL),a.id""", (revision, revision)).fetchall()
+        blocked = product_filter.blocked_keys(db)
         selected, excluded = [], []
         for row in rows:
-            result = _invalid_quote(row, now)
+            reason = product_filter.alert_exclusion(db, row, blocked=blocked)
+            result = ("closed", reason) if reason else _invalid_quote(row, now)
             if result is not None:
                 excluded.append((*result, row["id"]))
             else:

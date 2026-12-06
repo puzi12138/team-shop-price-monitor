@@ -9,8 +9,8 @@ TIER_LABELS = {1: "头车", 2: "二车", 3: "三车", 4: "Plus"}
 PLUS_TIER = 4
 PLUS_CONTEXTS = ("chatgpt-plus", "chatgpt-plus-recharge")
 _SIMPLIFIED = str.maketrans(
-    "車輪兩點時號開發貨後單質結團頭標準員帳賬資試兌換賣無沒過當購買錄啟長終個鐘間訂閱碼僅費課軟",
-    "车轮两点时号开发货后单质结团头标准员账账资试兑换卖无没过当购买录启长终个钟间订阅码仅费课软",
+    "車輪兩點時號開發貨後單質結團頭標準員帳賬資試兌換賣無沒過當購買錄啟長終個鐘間訂閱碼僅費課軟驗證簡訊馬",
+    "车轮两点时号开发货后单质结团头标准员账账资试兑换卖无没过当购买录启长终个钟间订阅码仅费课软验证简讯马",
 )
 _NUMBERS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}
 _ORDINAL = r"[0-9一二两三四五]"
@@ -50,15 +50,31 @@ _PLUS_OFFER_SIGNAL = re.compile(
     r"成品号|手搓|首登|账密|日抛|周抛|菲区|菲律宾|巴西|接[码马🐴🐎]"
     r"|(?<![a-z0-9])(?:2fa|codex|pix|upi|gopay|ideal)(?![a-z0-9])"
 )
-_SMS = r"(?:接\s*[码马玛吗蚂🐴🐎]|验证码)"
+_RECEIVE_CODE = r"接[\s.*_\-·\u200b\u200c\u200d\ufeff]*(?:[码马玛吗蚂🐴🐎][\ufe0e\ufe0f]?|m(?![a-z]))"
+_SMS = rf"(?:{_RECEIVE_CODE}|验证码)"
+_SMS_ONLY = re.compile(
+    rf"(?:仅|只)\s*(?:出售|卖|售|提供|发|含)?\s*(?:手机|短信|简讯)?{_SMS}"
+    r"(?!\s*(?:后|才|即可|就可|可?(?:登[录入]|使用|认证|验证|激活|绑定)|可用))"
+)
 _SMS_SERVICE = re.compile(
     rf"(?:单次|[\d一二两三四五六七八九十百]+次)\s*(?:手机)?{_SMS}"
-    rf"|(?:仅|只(?:卖|提供|含))\s*(?:手机)?{_SMS}"
     rf"|{_SMS}\s*(?:服务|平台|接口|卡密|套餐|次数)"
+    r"|(?:短信|简讯)\s*(?:验证码|代收|接收)|代收\s*(?:短信|简讯)"
+    r"|手机(?:号码|号)\s*(?:出租|出售|代收|代接)"
+    rf"|(?:plus|codex|头车|首车|[一二三123]车)[\s/:|]*(?:用)?{_RECEIVE_CODE}(?=\s*(?:$|[|/，,、【】()]))"
+    r"|\b(?:sms|phone)\s+(?:verification\s+)?code\b"
+    r"|\b(?:temporary|virtual|disposable)\s+(?:phone\s+)?number\b"
 )
-_PLUS_ACCOUNT_OR_RECHARGE = re.compile(
-    r"成品|独享(?:账[号户]|号)|账密|账号.{0,12}密码|日抛|周抛|会员|订阅"
+_GET_NUMBER = re.compile(r"(?:页面|手动|自助|自主|自动|在线)\s*[取换]\s*号")
+_PHONE_VERIFICATION = re.compile(rf"{_SMS}|(?:手机|电话号码|短信|简讯)")
+# Product names in a service's "works with" clause describe its audience.
+_SERVICE_PURPOSE = re.compile(r"(?:适用于|用于|仅供|面向|\bfor\b|\bworks\s+with\b)[^|,，;；。()【】]+")
+_SUBSCRIPTION_DELIVERY = re.compile(
+    r"成品|独享(?:账[号户]|号)|账密|账号.{0,12}密码|日抛|周抛|上车后"
+    r"|(?:天|日|周|月|年|开通|付费|质保)\s*(?:会员|订阅)"
     r"|正价代充|充值|直充|卡充|月卡|季卡|年卡"
+    r"|\b(?:plus\s+accounts?|prepaid\s+subscription|(?:monthly|annual)\s+(?:subscription|membership))\b"
+    r"|\bwith\s+(?:account\s+)?credentials\b"
 )
 _PLUS_UNRELATED = re.compile(
     r"剪映|京东|迅雷|百度网盘|夸克|优酷|芒果|爱奇艺|腾讯视频|饿了么|微软|索尼|酷狗|酷我|网易云|迪士尼"
@@ -74,6 +90,12 @@ _PLUS_NOT_DELIVERY = re.compile(
     r"|(?:半价|试用)\s*(?:优惠)?(?:名额|链接|券|权限)"
     r"|(?<![a-z0-9])plus\s*(?:(?:半价|试用|免费|优惠)\s*)?(?:名额|资格(?!专用))(?![a-z0-9])"
     r"|(?<![a-z0-9])(?:free\s*(?:[新老]号|成品(?:账?号)?|账号|号|会员)|api|sub2\s*/\s*cpa)(?![a-z0-9])"
+)
+_PAYMENT_CODE = r"(?:cdk(?![a-z0-9])|(?:二维)?码|链接|卡密|工具)"
+_PLUS_PAYMENT_ONLY = re.compile(
+    rf"(?<!不是)(?<![非不])纯\s*付(?:款)?\s*{_PAYMENT_CODE}"
+    rf"|(?:仅|只)\s*(?:提供|出售|卖)?\s*(?:付款|代付)\s*{_PAYMENT_CODE}"
+    rf"|{_PAYMENT_CODE}[\s|:-]*(?:仅|只)\s*(?:供|用于)?\s*付款(?!即可)"
 )
 _MULTIPLIER = re.compile(
     r"(?<![\d.])(?P<amount>\d+(?:\.\d+)?)\s*(?:倍(?:率|额度)?|×|x(?=$|[^a-z0-9]|team|business|gpt))"
@@ -148,15 +170,27 @@ def _normalized(value):
     return unicodedata.normalize("NFKC", str(value or "")).translate(_SIMPLIFIED).casefold()
 
 
+def _verification_service(text):
+    if _SMS_ONLY.search(text):
+        return True
+    service = _SMS_SERVICE.search(text) or (_GET_NUMBER.search(text) and _PHONE_VERIFICATION.search(text))
+    return bool(service and not _SUBSCRIPTION_DELIVERY.search(_SERVICE_PURPOSE.sub("", text)))
+
+
+def is_verification_service(title):
+    """Identify a listing for a phone number or verification code."""
+    return _verification_service(_normalized(title))
+
+
 def _non_plus_product(text):
-    return bool(_PLUS_NOT_DELIVERY.search(text) or _PLUS_UNRELATED.search(text) or _OTHER_GPT_PLAN.search(text)
-                or (_SMS_SERVICE.search(text) and not _PLUS_ACCOUNT_OR_RECHARGE.search(text)))
+    return bool(_PLUS_NOT_DELIVERY.search(text) or _PLUS_PAYMENT_ONLY.search(text)
+                or _PLUS_UNRELATED.search(text) or _OTHER_GPT_PLAN.search(text))
 
 
 def is_non_plus_listing(title):
     """Identify titles that explicitly describe a different product or service."""
     text = _normalized(title)
-    return _non_plus_product(text) or _TEAM_CONTEXT.search(text) is not None
+    return _verification_service(text) or _non_plus_product(text) or _TEAM_CONTEXT.search(text) is not None
 
 
 def _plus_offer(text, category):
@@ -175,6 +209,8 @@ def _plus_offer(text, category):
 def tier_for(title, context=""):
     """Return a ChatGPT Team car tier or a Plus offer with subscription entitlement."""
     text = _normalized(title)
+    if _verification_service(text):
+        return None
     category = _normalized(context)
     car_markers = _CAR.findall(text) + _CAR_NUMBER.findall(text)
     car_numbers = {_NUMBERS[marker] if marker in _NUMBERS else int(marker) for marker in car_markers}

@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from catalog_rules import expiry_status, is_non_plus_listing, pricing_window, tier_for
+from catalog_rules import expiry_status, is_non_plus_listing, is_verification_service, pricing_window, tier_for
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -230,6 +230,76 @@ class PricingWindowTests(unittest.TestCase):
                 self.assertIsNone(tier_for(title))
                 self.assertIsNone(tier_for(title, "chatgpt-plus"))
         for title in actual_plus:
+            with self.subTest(title=title):
+                self.assertFalse(is_non_plus_listing(title))
+                self.assertEqual(tier_for(title), 4)
+
+    def test_single_purpose_verification_listings_are_excluded_from_all_four_categories(self):
+        for title in (
+            "【美国专线】OpenAI Plus/Codex 接马｜美国号码短信验证码｜页面手动取号",
+            "OpenAI Plus/Codex 接码｜适用于 Plus 会员｜在线取号",
+            "ChatGPT Plus会员注册专用｜美国号码短信验证码｜自助取号",
+            "接码服务｜用于Plus会员首登",
+            "接码服务（适用于 Plus 成品账号首登）",
+            "ChatGPT Plus SMS verification code only",
+            "Temporary phone number for ChatGPT Plus accounts｜SMS verification code",
+            "ChatGPT Plus 接码",
+            "Codex 接🐎服務｜手动取号",
+            "CHATGPT PLUS 接-m｜单次验证码",
+            "ChatGPT Plus 接​碼｜美区手机号出租",
+            "ChatGPT Plus 簡訊驗證碼",
+            "（一次性版）codex plus全球接马 高成功率 cdk发货 1分钟重置100%成功 强烈推荐 【自主换号】",
+            "Codex Plus 全球接碼｜自助換號",
+            "5x Team 头车｜仅售接🐎服务｜Plus 账号可用",
+            "Team 二车专用 接玛平台",
+            "三车用接马｜自助取号",
+        ):
+            with self.subTest(title=title):
+                self.assertTrue(is_verification_service(title))
+                self.assertTrue(is_non_plus_listing(title))
+                for context in ("", "team_x5", "chatgpt-plus"):
+                    self.assertIsNone(tier_for(title, context))
+
+    def test_verification_instructions_preserve_account_lists(self):
+        for title, tier in (
+            ("UPI 手搓plus 带账密2FA 未接🐴 默认日抛", 4),
+            ("ChatGPT Plus 已接马", 4),
+            ("ChatGPT Plus 需要自行接码", 4),
+            ("域名邮箱plus成品号，质保首登，登录codex需验证手机号", 4),
+            ("Plus独享成品号｜未接玛｜账号+密码+2FA+取码链接", 4),
+            ("GP Plus月卡（超稳成品号） 下单赠送接🐎服务", 4),
+            ("ChatGPT Plus 1个月会员｜短信验证码登录", 4),
+            ("ChatGPT Plus 成品号｜只提供短信验证码登录", 4),
+            ("Plus成品号 带账密2FA 首登需短信验证码", 4),
+            ("Plus 成品号 带账密2FA 未接码 可自助换号", 4),
+            ("ChatGPT Plus account with 2FA, SMS verification code for first sign-in", 4),
+            ("ChatGPT Plus 成品号｜仅接码后可登录", 4),
+            ("5x Team 头车（自行接马）", 1),
+            ("5x Team 二车｜上车后5小时踢｜带2FA", 2),
+            ("5x Team 三车｜自助取号", 3),
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(is_verification_service(title))
+                self.assertEqual(tier_for(title), tier)
+
+    def test_plus_payment_tools_do_not_count_as_subscriptions(self):
+        for title in (
+            "1次UPI纯付CDK--开plus用（需自行提链）",
+            "100次UPI纯付CDK--开plus用（需自行提链）",
+            "ChatGPT Plus 仅提供付款码",
+            "Plus 付款 CDK｜仅供付款",
+        ):
+            with self.subTest(title=title):
+                self.assertTrue(is_non_plus_listing(title))
+                for context in ("", "chatgpt-plus", "chatgpt-plus-recharge"):
+                    self.assertIsNone(tier_for(title, context))
+        for title in (
+            "ChatGPT Plus 正常充值月卡，使用 UPI 卡付 CDK",
+            "ChatGPT Plus 一个月会员兑换码，纯付费正规充值",
+            "ChatGPT Plus 成品号 UPI 渠道 带账密2FA",
+            "ChatGPT Plus 会员充值（不是纯付CDK），支付后开通",
+            "ChatGPT Plus 正价代充，只付款即可自动开通",
+        ):
             with self.subTest(title=title):
                 self.assertFalse(is_non_plus_listing(title))
                 self.assertEqual(tier_for(title), 4)

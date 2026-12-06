@@ -1,11 +1,14 @@
 """Persist price minima and confirmed low-price notifications."""
 
 from collections.abc import Mapping
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from catalog_rules import TIER_LABELS
 import mail_delivery
+import product_filter
+import trend_history
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -51,13 +54,19 @@ def init_metrics(db):
         reason TEXT NOT NULL, event_at REAL NOT NULL, expires_at REAL NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', delivery TEXT NOT NULL DEFAULT '待提交',
         confirmed_round INTEGER NOT NULL, claim_at REAL,
-        attempts INTEGER NOT NULL DEFAULT 0, attempted_round INTEGER NOT NULL DEFAULT 0)""")
+        attempts INTEGER NOT NULL DEFAULT 0, attempted_round INTEGER NOT NULL DEFAULT 0,
+        inventory_offer_id INTEGER, price_offer_id INTEGER)""")
+    alert_columns = {column[1] for column in db.execute("PRAGMA table_info(market_alerts)")}
+    for name in ("inventory_offer_id", "price_offer_id"):
+        if name not in alert_columns:
+            db.execute(f"ALTER TABLE market_alerts ADD COLUMN {name} INTEGER")
     db.execute("CREATE INDEX IF NOT EXISTS market_alert_time ON market_alerts(event_at)")
     db.execute("CREATE INDEX IF NOT EXISTS market_alert_ready ON market_alerts(state,confirmed_round,id)")
     db.execute("""CREATE INDEX IF NOT EXISTS market_alert_product ON market_alerts(product_key)
         WHERE state IN ('pending','submitting')""")
     db.execute("CREATE INDEX IF NOT EXISTS market_alert_offer_price ON market_alerts(product_key,price)")
     mail_delivery.init_tables(db)
+    trend_history.init_tables(db)
 
 
 def _amount(value):
@@ -180,6 +189,25 @@ def _invalidate(db, key, detail):
     mail_delivery.cancel_pending(db, detail, key)
 
 
+def cancel_excluded_alerts(db):
+    """Cancel unsent deliveries while keeping completed and unknown results."""
+    blocked = product_filter.blocked_keys(db)
+    awaiting = db.execute(f"""SELECT a.*,{mail_delivery.LATEST_ALERT_TITLES}
+        FROM market_alerts a LEFT JOIN email_delivery e ON e.alert_id=a.id
+        {mail_delivery.ALERT_TITLE_JOINS}
+        WHERE a.state IN ('pending','submitting') OR e.state IN ('pending','claimed')""").fetchall()
+    for row in awaiting:
+        exclusion = product_filter.alert_exclusion(db, row, blocked=blocked)
+        if exclusion:
+            _cancel_alert(db, row["id"], exclusion)
+
+
+def _cancel_alert(db, alert_id, detail):
+    db.execute("""UPDATE market_alerts SET state='closed',delivery=?,claim_at=NULL
+        WHERE id=? AND state IN ('pending','submitting')""", (detail, alert_id))
+    mail_delivery.cancel_alert(db, alert_id, detail)
+
+
 def _record_available(db, row, total, revision, timestamp, expiry, preferences, email_enabled):
     key = row["key"]
     price = format(total, ".2f")
@@ -197,10 +225,10 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences, 
         WHERE product_key=? AND state IN ('pending','submitting') AND price<>?""", (key, price))
     mail_delivery.cancel_pending(db, "现价已变动", key, other_price=price)
     db.execute("""UPDATE market_alerts AS a SET confirmed_round=?,expires_at=MIN(expires_at,?),
-        title=?,shop=?,source=?,url=?
+        title=?,shop=?,source=?,url=?,inventory_offer_id=?,price_offer_id=?
         WHERE product_key=? AND price=? AND (state IN ('pending','submitting') OR EXISTS(
             SELECT 1 FROM email_delivery e WHERE e.alert_id=a.id AND e.state IN ('pending','claimed','sending')))""",
-        (revision, expiry, *_metadata(row), key, price))
+        (revision, expiry, *_metadata(row), inventory_offer_id, price_offer_id, key, price))
     mail_delivery.reconfirm(db, key, price, revision, inventory_offer_id, price_offer_id)
 
     threshold = preferences["threshold"].rstrip("0").rstrip(".")
@@ -218,10 +246,11 @@ def _record_available(db, row, total, revision, timestamp, expiry, preferences, 
             return
         reason = None
     event = db.execute("""INSERT INTO market_alerts
-        (product_key,tier,price,title,shop,source,url,reason,event_at,expires_at,confirmed_round,state,delivery)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (product_key,tier,price,title,shop,source,url,reason,event_at,expires_at,confirmed_round,state,delivery,
+         inventory_offer_id,price_offer_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (key, row["tier"], price, *_metadata(row), reason or "邮件启用后首次核实", timestamp, expiry, revision,
-         "pending" if reason else "closed", "待提交" if reason else "仅邮件"))
+         "pending" if reason else "closed", "待提交" if reason else "仅邮件", inventory_offer_id, price_offer_id))
     if email_enabled:
         mail_delivery.queue_alert(db, event.lastrowid, revision, key, inventory_offer_id, price_offer_id)
 
@@ -254,17 +283,23 @@ def finish_round(db, rows, now):
     mail_delivery.maintain_outbox(db, timestamp)
 
     minimums = {}
+    archive = defaultdict(list)
+    blocked = product_filter.blocked_keys(db)
     for row in rows:
+        if product_filter.automatic_exclusion(row):
+            continue
+        is_blocked = product_filter.is_blocked(blocked, row)
         key = row["key"]
         deadline = row.get("deadline")
         expires_at = min(timestamp + ALERT_SECONDS, deadline.timestamp()) if deadline else timestamp + ALERT_SECONDS
-        if row["stock"] is False:
+        if row["stock"] is False and not is_blocked:
             db.execute("""INSERT INTO market_alert_state VALUES(?,0,NULL)
                 ON CONFLICT(product_key) DO UPDATE SET in_stock=0""", (key,))
             _invalidate(db, key, "已核实缺货")
             continue
         if expires_at <= timestamp:
-            _invalidate(db, key, "商品已到期")
+            if not is_blocked:
+                _invalidate(db, key, "商品已到期")
             continue
         if row["stock"] is not True:
             continue
@@ -274,7 +309,7 @@ def finish_round(db, rows, now):
 
         qualifier = row.get("qualifier") or ""
         eligible = row["eligible"] and not qualifier
-        if eligible:
+        if eligible and not is_blocked:
             _record_available(db, row, total, revision, timestamp, expires_at, preferences[row["tier"]], email_enabled)
         if row.get("total_eligible", eligible):
             candidates = [("total", total, qualifier)]
@@ -282,6 +317,10 @@ def finish_round(db, rows, now):
             candidates = []
         if eligible and (hourly := _amount(row["hourly_price"])) is not None:
             candidates.append(("hourly", hourly, ""))
+        if candidates:
+            values = {metric: format(value, ".2f") for metric, value, _ in candidates}
+            archive[row["tier"]].append((*_metadata(row), row.get("variant") or "",
+                                        values.get("total"), values.get("hourly"), qualifier))
         for metric, value, note in candidates:
             slot = (row["tier"], metric)
             rank = (value, bool(note))
@@ -293,9 +332,11 @@ def finish_round(db, rows, now):
                          (tier, metric, bucket)).fetchone()
         if old is None or rank < (Decimal(old["value"]), bool(old["qualifier"])):
             db.execute("""INSERT OR REPLACE INTO market_minimums
-                (tier,metric,bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (tier, metric, bucket, format(rank[0], ".2f"), *_metadata(row), timestamp, qualifier, REFRESH_SECONDS))
+                (tier,metric,bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds,variant)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (tier, metric, bucket, format(rank[0], ".2f"), *_metadata(row), timestamp, qualifier,
+                 REFRESH_SECONDS, row.get("variant") or ""))
+    trend_history.save_round(db, revision, bucket, timestamp, archive, cutoff)
 
 
 def trend(db, tier, metric, now):
@@ -303,14 +344,12 @@ def trend(db, tier, metric, now):
     if tier not in TIER_LABELS or metric not in ("total", "hourly"):
         raise ValueError("请选择有效的商品类别和价格类型")
     cutoff = now.timestamp() - HISTORY_SECONDS
-    records = db.execute("""SELECT bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds
+    records = db.execute("""SELECT bucket,value,title,shop,source,url,observed_at,qualifier,cadence_seconds,variant
         FROM market_minimums WHERE tier=? AND metric=? AND observed_at>=? ORDER BY bucket""",
         (tier, metric, cutoff))
-    points = []
-    for record in records:
-        point = dict(record)
+    points = trend_history.visible_points(db, records, tier, metric, cutoff)
+    for point in points:
         point["checked_at"] = _beijing_text(point.pop("observed_at"))
-        points.append(point)
     return points
 
 
@@ -366,9 +405,15 @@ def _submit_claim(connect, alert_id, notifier, now_fn):
         db.execute("BEGIN IMMEDIATE")
         timestamp = now_fn().timestamp()
         _expire_alerts(db, timestamp)
-        record = db.execute("""SELECT a.*,r.revision FROM market_alerts a JOIN market_round r ON r.id=1
+        record = db.execute(f"""SELECT a.*,r.revision,{mail_delivery.LATEST_ALERT_TITLES}
+            FROM market_alerts a JOIN market_round r ON r.id=1 LEFT JOIN email_delivery e ON e.alert_id=a.id
+            {mail_delivery.ALERT_TITLE_JOINS}
             WHERE a.id=? AND a.state='submitting'""", (alert_id,)).fetchone()
         if record is None:
+            return False
+        reason = product_filter.alert_exclusion(db, record)
+        if reason:
+            _cancel_alert(db, record["id"], reason)
             return False
         if record["confirmed_round"] != record["revision"]:
             db.execute("""UPDATE market_alerts SET state='pending',claim_at=NULL,delivery='等待再次核实'
