@@ -184,6 +184,43 @@ class CatalogueRotationTests(unittest.TestCase):
         self.assertCountEqual(self.calls, [PORTABLE_SHOP, SECOND_SHOP, THIRD_SHOP, OTHER_SHOP])
         self.assertEqual(self.monitor.trend(3, "total")[-1]["value"], "8.00")
 
+    def test_priceai_seed_attribution_applies_to_generic_quote_and_catalogue(self):
+        shop = "https://example.org/shop/shared"
+        item = "https://example.org/item/ranked"
+        quote = dict(title="10x Team 头车 上车后5小时踢", price=12, stock=True, shop="来源店", url=item)
+        seed = dict(url=shop, product_url=item, name="来源店", source_id="16688-s1901")
+
+        def catalogue(_seed, _fetch):
+            return [], []
+
+        def detail(candidate, _fetch):
+            return candidate, ""
+
+        with (patch("monitor_core.fetch_priceai", return_value=([quote], [seed], [])),
+              patch("monitor_core.discover_shop", side_effect=catalogue) as scan,
+              patch("monitor_core.confirm_product", side_effect=detail) as confirm):
+            self.monitor.set_platform_16688_enabled(False)
+            self.monitor.refresh()
+            confirm.assert_not_called()
+            self.assertNotIn(shop, [call.args[0]["url"] for call in scan.call_args_list])
+            [discovered] = [row for row in self.monitor.shops() if row["url"] == shop]
+            self.assertTrue(discovered["enabled"])
+            self.assertTrue(discovered["platform_paused"])
+            self.assertEqual(self.monitor.latest_round()[1], [])
+
+            self.monitor.set_platform_16688_enabled(True)
+            self.now += timedelta(minutes=5)
+            self.monitor.refresh()
+            confirm.assert_called_once()
+            self.assertIn(shop, [call.args[0]["url"] for call in scan.call_args_list])
+            quotes = self.monitor.latest_round()[1]
+            self.assertCountEqual([row["source"] for row in quotes], ["PriceAI", "店铺"])
+            self.assertTrue(all(row["is_16688"] for row in quotes))
+
+            self.monitor.set_platform_16688_enabled(False)
+            self.assertEqual(self.monitor.latest_round()[1], [])
+            self.assertEqual(len(self.monitor.saved_history()), 2)
+
     def test_productive_shops_cover_each_category_before_normal_rotation(self):
         empty, extra = CHAIN + "/shop/E", CHAIN + "/shop/F"
         for url in (empty, extra):
