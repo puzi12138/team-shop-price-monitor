@@ -29,6 +29,7 @@ class QuoteRoundTests(unittest.TestCase):
         self.folder = self.enterContext(tempfile.TemporaryDirectory())
         self.now = START
         self.monitor = self.new_monitor()
+        self.monitor.set_platform_16688_enabled(True)
 
     def new_monitor(self):
         return Monitor(self.folder, clock=lambda: self.now, starter_shops=(("A", FIRST), ("B", SECOND)))

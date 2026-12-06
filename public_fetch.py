@@ -65,11 +65,12 @@ def retry_after(value, fallback):
 class PublicFetch(HTTPRedirectHandler):
     limit = 8 * 1024 * 1024
 
-    def __init__(self, cooldown, configure_cooldown, interval_for=None):
+    def __init__(self, cooldown, configure_cooldown, interval_for=None, *, allow_url=None):
         super().__init__()
         self.cooldown = cooldown
         self.configure_cooldown = configure_cooldown
         self.interval_for = interval_for or (lambda _host: LDXP_REQUEST_INTERVAL)
+        self.allow_url = allow_url
         self.opener = build_opener(self)
         self.last_access = {}
         self.rate_locks = {}
@@ -78,6 +79,7 @@ class PublicFetch(HTTPRedirectHandler):
 
     def check(self, url):
         url = public_url(url)
+        self._check_platform_enabled(url)
         host = urlsplit(url).hostname
         until = self.cooldown(host)
         if until > time.time():
@@ -97,12 +99,17 @@ class PublicFetch(HTTPRedirectHandler):
             delay = previous + interval - time.monotonic() if previous is not None else 0
             if delay > 0:
                 time.sleep(delay)
-            # A different worker can receive a cooldown while this request waits its turn.
+            # Settings or cooldown can change while a request waits its turn.
+            self._check_platform_enabled(url)
             until = self.cooldown(host)
             if until > time.time():
                 raise RuntimeError(f"{host} 暂停请求至 {datetime.fromtimestamp(until):%m-%d %H:%M}")
             self.last_access[group] = time.monotonic()
         return url
+
+    def _check_platform_enabled(self, url):
+        if self.allow_url is not None and not self.allow_url(url):
+            raise RuntimeError("此店铺平台的采样已关闭")
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self.check(newurl)

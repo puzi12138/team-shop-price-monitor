@@ -71,8 +71,8 @@ COMPACT_QUOTE_COLUMNS = COMPACT_QUOTE_FIRST + tuple(
 )
 SHOP_COLUMNS = (
     ("name", "店铺", 156, "w"),
+    ("enabled", "监控", 104, "center"),
     ("url", "网址", 500, "w"),
-    ("enabled", "监控", 76, "center"),
     ("origin", "添加方式", 104, "w"),
 )
 STATUS_COLUMNS = (
@@ -210,6 +210,7 @@ class DesktopMonitor:
         self.events = Queue()
         self.refreshing = False
         self.refresh_requested = False
+        self.platform_refresh_requested = False
         self.setting_quote_filters = False
         self.last_started = None
         self.last_quote_poll = None
@@ -228,6 +229,7 @@ class DesktopMonitor:
         self.sort_column = "total_price"
         self.sort_descending = False
         self.automatic = tk.BooleanVar(window, value=True)
+        self.platform_16688 = tk.BooleanVar(window, value=True)
         self.tier = tk.StringVar(window, value=ALL_TIERS)
         self.alert_tier = tk.StringVar(window, value=ALL_TIERS)
         self.source = tk.StringVar(window, value="全部来源")
@@ -661,6 +663,7 @@ class DesktopMonitor:
 
     def _build_shops(self, tabs):
         page = ttk.Frame(tabs, padding=(self._px(2), self._px(2), self._px(2), 0))
+        self.shop_page = page
         tabs.add(page, text="店铺")
         form = ttk.Frame(page)
         form.pack(fill="x", pady=(0, self._px(8)))
@@ -673,6 +676,9 @@ class DesktopMonitor:
         url_box.bind("<Return>", self._add_shop)
         ttk.Button(form, text="添加并采样", command=self._add_shop, style="Accent.TButton").grid(
             row=0, column=4, padx=(self._px(7), 0))
+        self.platform_16688_check = ttk.Checkbutton(
+            form, text="启用 16688", variable=self.platform_16688, command=self._toggle_platform_16688)
+        self.platform_16688_check.grid(row=1, column=0, columnspan=5, sticky="w", pady=(self._px(9), 0))
         tools = ttk.Frame(page)
         tools.pack(side="bottom", fill="x", pady=(self._px(8), 0))
         self.open_shop = ttk.Button(tools, text="打开店铺", command=lambda: self._open_row(
@@ -1033,14 +1039,7 @@ class DesktopMonitor:
             if self.tabs.select() == str(self.quote_page):
                 self._reload_quotes()
             self._reload_shops()
-            selected = self._selected(self.status_table, self.status_rows)
-            self.status_rows = self._update_table(self.status_table, self.api.statuses(),
-                                                  selected.get("name") if selected else None,
-                                                  lambda row: row.get("name"),
-                                                  lambda row: (row.get("name") or "—",
-                                                               row.get("checked_at") or "—",
-                                                               row.get("message") or "—"))
-            self._status_selection()
+            self._reload_statuses()
         except Exception as exc:
             self._show_activity(f"读取本地记录失败 · {exc}", ERROR)
 
@@ -1073,6 +1072,11 @@ class DesktopMonitor:
             self.history_page.reload(reset=False)
         elif page == str(self.alert_page):
             self._reload_alerts()
+        elif page == str(self.shop_page):
+            try:
+                self._reload_shops()
+            except Exception as exc:
+                self._show_activity(f"读取店铺失败 · {exc}", ERROR)
 
     def _reload_alerts(self, *, reload_settings=True):
         self.last_alert_poll = monotonic()
@@ -1103,13 +1107,51 @@ class DesktopMonitor:
             self.email_settings.reload()
 
     def _reload_shops(self):
+        self.platform_16688.set(self.api.platform_16688_enabled())
         selected = self._selected(self.shop_table, self.shop_rows)
+
+        def values(row):
+            state = "监控中" if row.get("enabled") else "已暂停"
+            if row.get("platform_paused"):
+                state = "平台已暂停"
+            return row.get("name") or "—", state, row.get("url") or "—", row.get("origin") or "—"
+
         self.shop_rows = self._update_table(
             self.shop_table, self.api.shops(), selected.get("url") if selected else None,
-            lambda row: row.get("url"),
-            lambda row: (row.get("name") or "—", row.get("url") or "—",
-                         "监控中" if row.get("enabled") else "已暂停", row.get("origin") or "—"))
+            lambda row: row.get("url"), values)
         self._shop_selection()
+
+    def _reload_statuses(self):
+        selected = self._selected(self.status_table, self.status_rows)
+        self.status_rows = self._update_table(
+            self.status_table, self.api.statuses(), selected.get("name") if selected else None,
+            lambda row: row.get("name"),
+            lambda row: (row.get("name") or "—", row.get("checked_at") or "—", row.get("message") or "—"))
+        self._status_selection()
+
+    def _toggle_platform_16688(self):
+        enabled = self.platform_16688.get()
+        try:
+            self.api.set_platform_16688_enabled(enabled)
+        except Exception as exc:
+            self.platform_16688.set(not enabled)
+            messagebox.showerror("保存 16688 设置失败", str(exc), parent=self.window)
+            return
+
+        # Cancel an earlier enable request without cancelling a refresh caused
+        # by adding or enabling an individual shop.
+        self.platform_refresh_requested = enabled and self.refreshing
+        self.quote_token = None
+        try:
+            self._reload_shops()
+            self._reload_quotes()
+            self._reload_statuses()
+        except Exception as exc:
+            self._show_activity(f"16688 设置已保存 · 读取本地记录失败 · {exc}", ERROR)
+        else:
+            self._show_activity("16688 已启用" if enabled else "16688 已暂停")
+        if enabled and not self.refreshing:
+            self._start_refresh()
 
     def _add_shop(self, _=None):
         url = self.shop_url.get().strip()
@@ -1138,7 +1180,7 @@ class DesktopMonitor:
         except Exception as exc:
             messagebox.showerror("更新监控状态失败", str(exc), parent=self.window)
             return
-        if enable:
+        if enable and not row.get("platform_paused"):
             self._start_refresh(queue_if_busy=True)
 
     def _choose_shop_file(self):
@@ -1432,6 +1474,7 @@ class DesktopMonitor:
             return
         self.refreshing = True
         self.refresh_requested = False
+        self.platform_refresh_requested = False
         self.last_started = monotonic()
         self.refresh_button.configure(state="disabled", text="采样中…")
         self._show_activity("正在采样…", ACCENT)
@@ -1477,7 +1520,7 @@ class DesktopMonitor:
                     self.refresh_button.configure(state="normal", text="立即刷新")
                     self._reload_saved()
                     quotes_reported = False
-                    if self.refresh_requested:
+                    if self.refresh_requested or self.platform_refresh_requested:
                         self._start_refresh()
         except Empty:
             pass

@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from catalog_rules import TIER_LABELS
 import mail_delivery
 import product_filter
+from shop_catalog import is_16688_offer
 import trend_history
 
 
@@ -189,17 +190,29 @@ def _invalidate(db, key, detail):
     mail_delivery.cancel_pending(db, detail, key)
 
 
-def cancel_excluded_alerts(db):
-    """Cancel unsent deliveries while keeping completed and unknown results."""
-    blocked = product_filter.blocked_keys(db)
-    awaiting = db.execute(f"""SELECT a.*,{mail_delivery.LATEST_ALERT_TITLES}
+def _unsent_alerts(db):
+    return db.execute(f"""SELECT a.*,{mail_delivery.LATEST_ALERT_FIELDS}
         FROM market_alerts a LEFT JOIN email_delivery e ON e.alert_id=a.id
         {mail_delivery.ALERT_TITLE_JOINS}
         WHERE a.state IN ('pending','submitting') OR e.state IN ('pending','claimed')""").fetchall()
-    for row in awaiting:
+
+
+def cancel_excluded_alerts(db):
+    """Cancel unsent deliveries while keeping completed and unknown results."""
+    blocked = product_filter.blocked_keys(db)
+    for row in _unsent_alerts(db):
         exclusion = product_filter.alert_exclusion(db, row, blocked=blocked)
         if exclusion:
             _cancel_alert(db, row["id"], exclusion)
+
+
+def cancel_16688_alerts(db):
+    """Close unsent 16688 reminders after the platform is disabled."""
+    if mail_delivery.alerts_16688_enabled(db):
+        return
+    for row in _unsent_alerts(db):
+        if mail_delivery.is_16688_alert(row):
+            _cancel_alert(db, row["id"], mail_delivery.PLATFORM_16688_DISABLED)
 
 
 def _cancel_alert(db, alert_id, detail):
@@ -285,7 +298,10 @@ def finish_round(db, rows, now):
     minimums = {}
     archive = defaultdict(list)
     blocked = product_filter.blocked_keys(db)
+    enabled_16688 = mail_delivery.alerts_16688_enabled(db)
     for row in rows:
+        if not enabled_16688 and is_16688_offer(row):
+            continue
         if product_filter.automatic_exclusion(row):
             continue
         is_blocked = product_filter.is_blocked(blocked, row)
@@ -405,11 +421,14 @@ def _submit_claim(connect, alert_id, notifier, now_fn):
         db.execute("BEGIN IMMEDIATE")
         timestamp = now_fn().timestamp()
         _expire_alerts(db, timestamp)
-        record = db.execute(f"""SELECT a.*,r.revision,{mail_delivery.LATEST_ALERT_TITLES}
+        record = db.execute(f"""SELECT a.*,r.revision,{mail_delivery.LATEST_ALERT_FIELDS}
             FROM market_alerts a JOIN market_round r ON r.id=1 LEFT JOIN email_delivery e ON e.alert_id=a.id
             {mail_delivery.ALERT_TITLE_JOINS}
             WHERE a.id=? AND a.state='submitting'""", (alert_id,)).fetchone()
         if record is None:
+            return False
+        if not mail_delivery.alerts_16688_enabled(db) and mail_delivery.is_16688_alert(record):
+            _cancel_alert(db, record["id"], mail_delivery.PLATFORM_16688_DISABLED)
             return False
         reason = product_filter.alert_exclusion(db, record)
         if reason:

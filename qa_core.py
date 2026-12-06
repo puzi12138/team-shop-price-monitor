@@ -112,6 +112,7 @@ class MonitorAcceptance(unittest.TestCase):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
             path = Path(scratch)
             monitor = monitor_core.Monitor(path, fixture.fetch, starter_shops=(), clock=lambda: fixture.now)
+            monitor.set_platform_16688_enabled(True)
 
             def refresh():
                 monitor.refresh(fixture.events.append)
@@ -156,8 +157,8 @@ class MonitorAcceptance(unittest.TestCase):
                 """, encoding="utf-8")
                 self.assertEqual(monitor.import_shops(saved), 1)
                 self.assertEqual(monitor.import_shops(saved), 0)
-                self.assertIn({"name": "第三家", "url": BASE + "/shop/S303", "enabled": 1, "origin": "网页导入"},
-                              monitor.shops())
+                self.assertIn({"name": "第三家", "url": BASE + "/shop/S303", "enabled": 1,
+                               "origin": "网页导入", "platform_paused": False}, monitor.shops())
 
                 fixture.shop_calls.clear()
                 set_round(3)

@@ -13,8 +13,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 import mail_delivery
+import market_metrics
 from monitor_core import PRICEAI
-from qa_features import Fixture, PRODUCTS, item
+from qa_features import Fixture, PRODUCTS, SHOP, item
 
 
 RECIPIENT = "recipient@example.net"
@@ -449,6 +450,51 @@ class EmailDeliveryTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.smtp.send_message.assert_not_called()
         self.assertEqual(self.rows()[0]["state"], "closed")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows user DPAPI")
+    def test_platform_close_during_smtp_login_keeps_other_platform_in_digest(self):
+        self.configure()
+        linked_shop = "https://wzyp.cn/shop/sample-shop"
+        linked = dict(item("G8999", 11), url="https://wzyp.cn/item/sample", shop_url=linked_shop)
+        self.monitor.set_shop("链动测试店", linked_shop)
+        rows = {SHOP: self.fixture.store_rows, linked_shop: [linked]}
+
+        def catalogue(seed, _fetch):
+            return rows[seed["url"]], []
+
+        with (patch("monitor_core.fetch_priceai", return_value=([], [], [])),
+              patch("monitor_core.discover_shop", side_effect=catalogue),
+              patch.object(self.monitor, "_schedule_email"),
+              patch.object(market_metrics, "deliver_pending")):
+            self.monitor.refresh()
+        self.assertEqual(len(self.rows()), 2)
+
+        authenticating, resume = Event(), Event()
+
+        def hold_login(_username, _password):
+            authenticating.set()
+            self.assertTrue(resume.wait(4))
+
+        self.smtp.login.side_effect = hold_login
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            sending = worker.submit(self.deliver)
+            try:
+                self.assertTrue(authenticating.wait(4))
+                self.monitor.set_platform_16688_enabled(False)
+            finally:
+                resume.set()
+            sending.result(5)
+
+        self.smtp.send_message.assert_called_once()
+        message = self.smtp.send_message.call_args.args[0]
+        self.assertEqual(message["Subject"], "价格监控到价提醒 · 1 条")
+        self.assertIn(linked["url"], message.get_content())
+        self.assertNotIn(PRODUCTS + "G8101", message.get_content())
+        with self.monitor.connect() as db:
+            deliveries = {row["url"]: (row["state"], row["error"]) for row in db.execute("""
+                SELECT a.url,e.state,e.error FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id""")}
+        self.assertEqual(deliveries[PRODUCTS + "G8101"], ("closed", "16688 已关闭"))
+        self.assertEqual(deliveries[linked["url"]], ("sent", ""))
 
 
 if __name__ == "__main__":

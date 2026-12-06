@@ -22,6 +22,29 @@ PLATFORM_LDXP = {
 }
 PLATFORM_SHOP_API = PLATFORM_LDXP | {"catfk.com", "www.catfk.com"}
 BASE_16688 = "https://www.16688.com.cn"
+
+
+def is_16688_offer(row):
+    """Recognize the merchant platform from its source ID or exact URL host."""
+    if not isinstance(row, dict):
+        row = dict(row)
+    if row.get("is_16688") in (True, 1, "1"):
+        return True
+    source = str(row.get("source_id") or "").strip().casefold()
+    if source == "16688" or source.startswith("16688-"):
+        return True
+    for field in ("scope", "url", "product_url", "shop_url"):
+        address = row.get(field)
+        if isinstance(address, str) and address:
+            try:
+                host = urlsplit(address).hostname
+            except ValueError:
+                continue
+            if host and host.rstrip(".").lower() in PLATFORM_16688:
+                return True
+    return False
+
+
 DETAIL_16688 = BASE_16688 + "/shopApi/goods/detail"
 PRODUCT_HOSTS = {
     "www.catfk.com": "catfk.com", "www.wzyp.cn": "wzyp.cn",

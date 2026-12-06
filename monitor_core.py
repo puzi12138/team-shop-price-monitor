@@ -21,7 +21,8 @@ from portable_shops import PortableShops
 from price_source import fetch_priceai
 from public_fetch import LDXP_LIMITED_INTERVAL, LDXP_REQUEST_INTERVAL, PublicFetch, platform_host, public_url
 from shop_catalog import (
-    ChainPageSizeRejected, PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API, confirm_product, discover_shop, product_key,
+    ChainPageSizeRejected, PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API, confirm_product, discover_shop,
+    BASE_16688, is_16688_offer, product_key,
 )
 from shop_import import canonical_shop, saved_merchants
 
@@ -31,6 +32,9 @@ STORE = "店铺"
 PORTABLE = "常用清单"
 BEIJING = timezone(timedelta(hours=8))
 SCAN_WORKERS = 6
+HOST_16688 = urlsplit(BASE_16688).hostname
+VISIBLE_PLATFORM = """(o.is_16688=0 OR EXISTS (
+    SELECT 1 FROM platform_options WHERE host=? AND enabled=1))"""
 LDXP_RECOVERY_SECONDS = 24 * 60 * 60
 # Kept for compatibility with older local QA imports. The current scheduler
 # does not use a wall-clock cutoff and completes the enabled-shop queue.
@@ -117,7 +121,9 @@ class Monitor:
         self._mail_guard = threading.Lock()
         self._mail_worker = None
         self._mail_again = False
-        self.fetch = fetch or PublicFetch(self.cooldown, self.delay_host, self.interval_for)
+        self._active_quote_revision = None
+        self.fetch = fetch or PublicFetch(self.cooldown, self.delay_host, self.interval_for,
+                                         allow_url=self._platform_allows_url)
         self.clock = clock or (lambda: datetime.now(BEIJING))
         self.notifier = notifier
         self.portable = PortableShops(shop_list)
@@ -132,13 +138,16 @@ class Monitor:
                 CREATE TABLE IF NOT EXISTS cooldown(host TEXT PRIMARY KEY, until REAL);
                 CREATE TABLE IF NOT EXISTS platform_state(
                     host TEXT PRIMARY KEY, limited INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS platform_options(
+                    host TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                    switch_revision INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS offers(
                     id INTEGER PRIMARY KEY, scope TEXT, url TEXT, variant TEXT, tier INTEGER,
                     title TEXT, price TEXT, currency TEXT, stock INTEGER, shop TEXT, source TEXT,
                     checked_at TEXT, source_time TEXT, listed_at TEXT, source_stale INTEGER,
                     seen INTEGER, change TEXT, min_qty REAL DEFAULT 1,
                     product_updated_at TEXT, observed_change_at TEXT,
-                    normalized_product TEXT,
+                    normalized_product TEXT, is_16688 INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(scope,url,variant,tier));
                 CREATE TABLE IF NOT EXISTS samples(
                     offer_id INTEGER, checked_at TEXT, price TEXT, currency TEXT, stock INTEGER,
@@ -150,10 +159,14 @@ class Monitor:
                     reason TEXT, hourly_reason TEXT, checked_at TEXT);
                 CREATE TABLE IF NOT EXISTS quote_round(
                     id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, started_at REAL NOT NULL,
-                    completed_at REAL, discarded INTEGER NOT NULL DEFAULT 0);
+                    completed_at REAL, discarded INTEGER NOT NULL DEFAULT 0, platform_16688_revision INTEGER);
                 CREATE TABLE IF NOT EXISTS quote_round_offers(offer_id INTEGER PRIMARY KEY);
             """)
             db.execute("BEGIN IMMEDIATE")
+            if "switch_revision" not in {row[1] for row in db.execute("PRAGMA table_info(platform_options)")}:
+                db.execute("ALTER TABLE platform_options ADD COLUMN switch_revision INTEGER NOT NULL DEFAULT 0")
+            if "platform_16688_revision" not in {row[1] for row in db.execute("PRAGMA table_info(quote_round)")}:
+                db.execute("ALTER TABLE quote_round ADD COLUMN platform_16688_revision INTEGER")
             self._init_shop_progress(db)
             offer_columns = {col[1] for col in db.execute("PRAGMA table_info(offers)")}
             if "min_qty" not in offer_columns:
@@ -166,6 +179,11 @@ class Monitor:
                 rows = db.execute("SELECT id,url FROM offers").fetchall()
                 db.executemany("UPDATE offers SET normalized_product=? WHERE id=?",
                                ((product_key(row["url"]), row["id"]) for row in rows))
+            if "is_16688" not in offer_columns:
+                db.execute("ALTER TABLE offers ADD COLUMN is_16688 INTEGER NOT NULL DEFAULT 0")
+                rows = db.execute("SELECT id,url,scope FROM offers").fetchall()
+                db.executemany("UPDATE offers SET is_16688=1 WHERE id=?",
+                               ((r["id"],) for r in rows if is_16688_offer(r)))
             sample_columns = {col[1] for col in db.execute("PRAGMA table_info(samples)")}
             for column in ("total_price", "hourly_price", "product_updated_at", "observed_change_at"):
                 if column not in sample_columns:
@@ -176,6 +194,10 @@ class Monitor:
             product_filter.init_tables(db)
             market_metrics.init_metrics(db)
             self._init_quote_view_version(db)
+            added = db.execute("INSERT OR IGNORE INTO platform_options(host,enabled) VALUES(?,0)",
+                               (HOST_16688,)).rowcount
+            if added:
+                self._pause_16688(db)
             if migrated:
                 market_metrics.cancel_excluded_alerts(db)
             # An inherited live cooldown is evidence of a platform response
@@ -242,9 +264,11 @@ class Monitor:
 
     def _begin_quote_round(self):
         with self.connect() as db:
-            db.execute("""INSERT INTO quote_round(id,revision,started_at) VALUES(1,1,?)
+            db.execute("""INSERT INTO quote_round(id,revision,started_at,platform_16688_revision)
+                VALUES(1,1,?,(SELECT switch_revision FROM platform_options WHERE host=? AND enabled=1))
                 ON CONFLICT(id) DO UPDATE SET revision=revision+1,started_at=excluded.started_at,
-                completed_at=NULL,discarded=0""", (self.clock().timestamp(),))
+                completed_at=NULL,discarded=0,platform_16688_revision=excluded.platform_16688_revision""",
+                (self.clock().timestamp(), HOST_16688))
             db.execute("DELETE FROM quote_round_offers")
             return db.execute("SELECT revision FROM quote_round WHERE id=1").fetchone()[0]
 
@@ -295,6 +319,35 @@ class Monitor:
                 yield db
         finally:
             db.close()
+
+    def platform_16688_enabled(self, db=None, *, quote_revision=None):
+        if db is None:
+            with self.connect() as connection:
+                return self.platform_16688_enabled(connection, quote_revision=quote_revision)
+        if quote_revision is None:
+            return db.execute("SELECT 1 FROM platform_options WHERE host=? AND enabled=1",
+                              (HOST_16688,)).fetchone() is not None
+        # A re-enabled platform may resume at the start of the next round.
+        return db.execute("""SELECT 1 FROM platform_options p JOIN quote_round q
+            ON p.switch_revision=q.platform_16688_revision WHERE p.host=? AND p.enabled=1
+            AND q.id=1 AND q.revision=? AND q.completed_at IS NULL AND q.discarded=0""",
+            (HOST_16688, quote_revision)).fetchone() is not None
+
+    @staticmethod
+    def _pause_16688(db):
+        db.execute("DELETE FROM quote_round_offers WHERE offer_id IN (SELECT id FROM offers WHERE is_16688=1)")
+        db.execute("UPDATE offers SET seen=0 WHERE is_16688=1 AND seen=1")
+        market_metrics.cancel_16688_alerts(db)
+
+    def set_platform_16688_enabled(self, enabled):
+        enabled = bool(enabled)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.platform_16688_enabled(db) != enabled:
+                db.execute("""UPDATE platform_options SET enabled=?,switch_revision=switch_revision+1
+                    WHERE host=?""", (int(enabled), HOST_16688))
+                if not enabled:
+                    self._pause_16688(db)
 
     def cooldown(self, host):
         with self.connect() as db:
@@ -355,7 +408,10 @@ class Monitor:
 
     def shops(self):
         ordered = sorted(self._all_shops().values(), key=lambda r: (not r["enabled"],r["name"]))
-        return [{k: r[k] for k in ("url", "name", "enabled", "origin")} for r in ordered]
+        enabled = self.platform_16688_enabled()
+        return [dict(url=r["url"], name=r["name"], enabled=r["enabled"], origin=r["origin"],
+                     platform_paused=not enabled and (is_16688_offer(r) or is_16688_offer(r["seed"])))
+                for r in ordered]
 
     def set_shop(self, name, url, enabled=True):
         url = public_url(url)
@@ -422,12 +478,16 @@ class Monitor:
         count = 0
         new_exclusions = 0
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             round_active = quote_revision is not None
             if round_active:
-                db.execute("BEGIN IMMEDIATE")
                 if db.execute("""SELECT 1 FROM quote_round
                     WHERE revision=? AND completed_at IS NULL AND discarded=0""", (quote_revision,)).fetchone() is None:
                     return "已跳过结束轮次的报价"
+            allow_16688 = self.platform_16688_enabled(db, quote_revision=quote_revision)
+            scope_16688 = is_16688_offer({"scope": scope})
+            if scope_16688 and not allow_16688:
+                return "16688 采样已关闭"
             if not supplement:
                 db.execute("UPDATE offers SET seen=0 WHERE scope=?", (scope,))
                 if round_active:
@@ -440,6 +500,9 @@ class Monitor:
                     continue
             excluded = product_filter.original_verification_keys(db)
             for row in rows:
+                is_16688 = scope_16688 or is_16688_offer(row)
+                if is_16688 and not allow_16688:
+                    continue
                 title = str(row.get("title") or "").strip()
                 tier = tier_for(title, row.get("context") or "")
                 original = source == STORE and not failed and not row.get("source_stale")
@@ -457,6 +520,11 @@ class Monitor:
                 variant = str(row.get("variant") or "")
                 product = product_key(url)
                 sku = product, variant
+                old = db.execute("SELECT * FROM offers WHERE scope=? AND url=? AND variant=? AND tier=?",
+                                 (scope, url, variant, tier)).fetchone()
+                is_16688 = is_16688 or bool(old and old["is_16688"])
+                if is_16688 and not allow_16688:
+                    continue
                 if original and (verification or sku in excluded):
                     changed = product_filter.record_original_classification(
                         db, product, variant, sampled.timestamp(), verification=verification)
@@ -467,8 +535,6 @@ class Monitor:
                         excluded.discard(sku)
                 if sku in excluded:
                     continue
-                old = db.execute("SELECT * FROM offers WHERE scope=? AND url=? AND variant=? AND tier=?",
-                                 (scope, url, variant, tier)).fetchone()
                 stock = row.get("stock")
                 stock = int(stock) if type(stock) is bool else None
                 price = price_string(row.get("price"))
@@ -496,23 +562,25 @@ class Monitor:
                 observed_change_at = max(event_at or "", old["observed_change_at"] or "") if old else event_at
                 db.execute("""INSERT INTO offers(scope,url,variant,tier,title,price,currency,stock,shop,source,
                     checked_at,source_time,listed_at,source_stale,seen,change,min_qty,product_updated_at,
-                    observed_change_at,normalized_product)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
+                    observed_change_at,normalized_product,is_16688)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)
                     ON CONFLICT(scope,url,variant,tier) DO UPDATE SET title=excluded.title,price=excluded.price,
                     currency=excluded.currency,stock=excluded.stock,shop=excluded.shop,checked_at=excluded.checked_at,
                     source_time=excluded.source_time,listed_at=excluded.listed_at,source_stale=excluded.source_stale,
                     seen=1,change=excluded.change,min_qty=excluded.min_qty,
                     product_updated_at=excluded.product_updated_at,observed_change_at=excluded.observed_change_at,
-                    normalized_product=excluded.normalized_product""",
+                    normalized_product=excluded.normalized_product,is_16688=excluded.is_16688""",
                     (scope, url, variant, tier, title, price, currency, stock, shop, source, checked, source_time,
-                     listed_at, stale, change, min_qty, product_updated_at, observed_change_at or None, product))
+                     listed_at, stale, change, min_qty, product_updated_at, observed_change_at or None, product,
+                     int(is_16688)))
                 offer_id = old["id"] if old else db.execute("SELECT last_insert_rowid()").fetchone()[0]
                 if round_active and sample:
                     db.execute("INSERT OR IGNORE INTO quote_round_offers VALUES(?)", (offer_id,))
                 if observed is not None and not stale:
                     observed.append(dict(row, id=offer_id, tier=tier, url=url, variant=variant, title=title, shop=shop,
                                          source=source, scope=scope, price=price, currency=currency,
-                                         stock=None if stock is None else bool(stock), min_qty=min_qty))
+                                         stock=None if stock is None else bool(stock), min_qty=min_qty,
+                                         is_16688=is_16688))
                 if sample:
                     db.execute("""INSERT OR REPLACE INTO samples(offer_id,checked_at,price,currency,stock,
                         total_price,hourly_price,product_updated_at,observed_change_at) VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -574,7 +642,7 @@ class Monitor:
         shops = self.shops()
         known = {s["url"]: s for s in shops}
         paused = {s["url"] for s in shops if not s["enabled"]}
-        by_product = {product_key(s["product_url"]): s.get("url", "") for s in seeds if s.get("product_url")}
+        by_product = {product_key(s["product_url"]): s for s in seeds if s.get("product_url")}
         by_name = {}
         for shop in shops:
             by_name.setdefault(shop["name"], set()).add(shop["url"])
@@ -590,8 +658,12 @@ class Monitor:
             if sku in checked:
                 continue
             targets = by_name.get(q.get("shop"), set())
-            expected = by_product.get(key) or (next(iter(targets)) if len(targets) == 1 else "")
+            seed = by_product.get(key, {})
+            expected = seed.get("url") or (next(iter(targets)) if len(targets) == 1 else "")
             if expected in paused or (not expected and targets & paused):
+                continue
+            from_16688 = (is_16688_offer(q) or is_16688_offer(seed) or is_16688_offer({"url": expected}))
+            if from_16688 and not self.platform_16688_enabled(quote_revision=self._active_quote_revision):
                 continue
             checked.add(sku)
             try:
@@ -611,7 +683,9 @@ class Monitor:
             scope = (canonical_shop(url) or url.rstrip("/")) if url else ""
             # An unlabelled single-product site can still be checked by its full URL.
             scope = scope or row["url"]
-            if scope in paused:
+            if from_16688:
+                row = dict(row, is_16688=True)
+            if scope in paused or not self._platform_allows_offer(dict(row, scope=scope)):
                 continue
             if scope not in known:
                 with self.connect() as db:
@@ -681,10 +755,13 @@ class Monitor:
                        total_price=total, hourly_price=hourly, deadline=deadline)
 
     def _queue_catalogues(self, shops, queues, queued):
+        allow_16688 = self.platform_16688_enabled(quote_revision=self._active_quote_revision)
         ordered = sorted((s for s in shops.values() if s["enabled"] and s["url"] not in queued),
                          key=lambda s: (s["last_visit"], s["origin"] != PORTABLE, s["url"]))
         for shop in ordered:
             url = shop["url"]
+            if not allow_16688 and (is_16688_offer(shop) or is_16688_offer(shop["seed"])):
+                continue
             queues.setdefault(catalogue_host(url), deque()).append(shop)
             queued.add(url)
 
@@ -722,6 +799,9 @@ class Monitor:
             queue.extendleft(reversed(promoted))
 
     def _shop_enabled(self, shop):
+        if (is_16688_offer(shop) or is_16688_offer(shop["seed"])) and not self.platform_16688_enabled(
+                quote_revision=self._active_quote_revision):
+            return False
         if shop["origin"] == PORTABLE:
             return self.portable.get().get(shop["url"], {}).get("enabled", False)
         with self.connect() as db:
@@ -729,17 +809,37 @@ class Monitor:
         return bool(row and row["enabled"])
 
     def _scan_catalogue(self, seed):
+        from_16688 = is_16688_offer(seed)
+        if from_16688 and not self.platform_16688_enabled(quote_revision=self._active_quote_revision):
+            return [], ["16688 采样已关闭"], self.clock()
         rows, notes = discover_shop(seed, self._fetch_in_round)
+        if from_16688:
+            rows = [dict(row, is_16688=True) for row in rows]
         return rows, notes, self.clock()
 
     def _scan_priceai(self):
         quotes, seeds, notes = fetch_priceai(self._fetch_in_round, cache_path=self.folder / "team-cache.json")
+        products_16688 = {product_key(seed["product_url"]) for seed in seeds
+                         if seed.get("product_url") and is_16688_offer(seed)}
+        if products_16688:
+            quotes = [dict(quote, is_16688=True)
+                      if quote.get("url") and product_key(quote["url"]) in products_16688 else quote
+                      for quote in quotes]
         return quotes, seeds, notes, self.clock()
 
-    def _fetch_in_round(self, *args, **kwargs):
+    def _platform_allows_offer(self, row):
+        return not is_16688_offer(row) or self.platform_16688_enabled(quote_revision=self._active_quote_revision)
+
+    def _platform_allows_url(self, url):
+        return self._platform_allows_offer({"url": url})
+
+    def _fetch_in_round(self, url, *args, **kwargs):
         if self._closed.is_set():
             raise RuntimeError("窗口已关闭，采样已停止")
-        return self.fetch(*args, **kwargs)
+        # The built-in transport also checks redirects and delayed requests.
+        if getattr(self.fetch, "allow_url", None) != self._platform_allows_url and not self._platform_allows_url(url):
+            raise RuntimeError("16688 采样已关闭")
+        return self.fetch(url, *args, **kwargs)
 
     def _scan_details(self, quotes, seeds, scanned_products, revision):
         observed = []
@@ -840,7 +940,7 @@ class Monitor:
                         self._queue_catalogues(shops, queues, queued)
                         host_order.extend(host for host in queues if host not in known_hosts)
                         for quote in quotes:
-                            if url := quote.get("url"):
+                            if (url := quote.get("url")) and self._platform_allows_offer(quote):
                                 details_by_host.setdefault(catalogue_host(url), []).append(quote)
                     except Exception as error:
                         quotes, seeds, agg_notes = [], [], [error]
@@ -860,6 +960,9 @@ class Monitor:
                     busy.remove(host)
                     url = shop["url"]
                     attempted += 1
+                    if not self._platform_allows_offer(seed):
+                        report(f"已尝试 {attempted}/{len(queued)} 家店铺 · {shop['name']}")
+                        continue
                     try:
                         rows, notes, sampled_at = future.result()
                     except ChainPageSizeRejected as error:
@@ -920,6 +1023,7 @@ class Monitor:
                 report("另一个窗口正在采样，本轮跳过")
                 return
             quote_revision = self._begin_quote_round()
+            self._active_quote_revision = quote_revision
             report("本轮开始 · 正在并行读取店铺和 PriceAI")
             observed = []
             result = self._collect_catalogues(report, observed, quote_revision)
@@ -943,9 +1047,10 @@ class Monitor:
             paused = {s["url"] for s in self.shops() if not s["enabled"]}
             with self.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
+                allow_16688 = self.platform_16688_enabled(db, quote_revision=quote_revision)
                 excluded = product_filter.original_verification_keys(db)
                 rows = [r for r in observed if r["scope"] not in paused and
-                        product_filter.key_for(r) not in excluded]
+                        (allow_16688 or not is_16688_offer(r)) and product_filter.key_for(r) not in excluded]
                 decisions = {}
                 market_metrics.finish_round(db, list(self._qualified(rows, now, decisions)), now)
                 db.execute("DELETE FROM last_comparison")
@@ -967,6 +1072,7 @@ class Monitor:
         finally:
             if lockfile:
                 lockfile.close()
+            self._active_quote_revision = None
             self.latch.release()
 
     def _schedule_email(self):
@@ -1052,8 +1158,8 @@ class Monitor:
             rows = [dict(r) for r in db.execute(f"""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
                 c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
                 FROM offers o LEFT JOIN shops s ON o.scope=s.url LEFT JOIN last_comparison c ON c.offer_id=o.id
-                WHERE {product_filter.CURRENT_OFFER}
-                ORDER BY o.seen DESC, o.checked_at DESC, o.tier, o.shop, o.title""")]
+                WHERE {product_filter.CURRENT_OFFER} AND {VISIBLE_PLATFORM}
+                ORDER BY o.seen DESC, o.checked_at DESC, o.tier, o.shop, o.title""", (HOST_16688,))]
         return self._format_quotes(rows)
 
     @staticmethod
@@ -1065,7 +1171,7 @@ class Monitor:
         # The counter advances in the writer's own transaction, including from
         # another process, and rolls back with the underlying change.
         for table in ("quote_round", "quote_round_offers", "offers", "shops", "last_comparison",
-                      "blocked_products", "original_verification_services"):
+                      "blocked_products", "original_verification_services", "platform_options"):
             for operation in ("INSERT", "UPDATE", "DELETE"):
                 event = "UPDATE OF url,enabled" if table == "shops" and operation == "UPDATE" else operation
                 db.execute(f"""CREATE TRIGGER IF NOT EXISTS quote_view_{table}_{operation}
@@ -1084,8 +1190,8 @@ class Monitor:
             c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
             FROM quote_round_offers q JOIN offers o ON o.id=q.offer_id LEFT JOIN shops s ON o.scope=s.url
             LEFT JOIN last_comparison c ON c.offer_id=o.id AND ?
-            WHERE {product_filter.CURRENT_OFFER} AND o.seen=1 AND o.source_stale=0
-            ORDER BY o.checked_at DESC,o.tier,o.shop,o.title""", (complete,))]
+            WHERE {product_filter.CURRENT_OFFER} AND o.seen=1 AND o.source_stale=0 AND {VISIBLE_PLATFORM}
+            ORDER BY o.checked_at DESC,o.tier,o.shop,o.title""", (complete, HOST_16688))]
         return dict(state), rows
 
     def latest_round(self):

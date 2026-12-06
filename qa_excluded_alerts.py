@@ -69,6 +69,29 @@ class ExcludedAlertTests(unittest.TestCase):
         self.assertEqual([event["url"] for event in self.fixture.notifications], [self.eligible_url])
         self.assertEqual(self.monitor.alerts(4)[0]["title"], VERIFICATION)
 
+    def test_platform_close_cancels_queued_windows_alert_and_reopen_deduplicates(self):
+        now = self.fixture.moment.timestamp()
+        delivered = market_metrics._claim_pending(self.monitor.connect, now)
+        self.assertTrue(market_metrics._submit_claim(self.monitor.connect, delivered, self.fixture.notified,
+                                                    self.monitor.clock))
+        pending = market_metrics._claim_pending(self.monitor.connect, now)
+        self.monitor.set_platform_16688_enabled(False)
+        self.assertFalse(market_metrics._submit_claim(self.monitor.connect, pending, self.fixture.notified,
+                                                     self.monitor.clock))
+        with self.monitor.connect() as db:
+            states = {row["id"]: (row["state"], row["delivery"]) for row in db.execute(
+                "SELECT id,state,delivery FROM market_alerts")}
+        self.assertEqual(states[delivered], ("complete", "已提交 Windows"))
+        self.assertEqual(states[pending], ("closed", "16688 已关闭"))
+
+        self.monitor = self.fixture.build()
+        self.fixture.refresh(self.monitor, 5)
+        self.assertEqual(len(self.fixture.notifications), 1)
+        self.fixture.store_rows[0]["price"] = 7
+        self.fixture.refresh(self.monitor, 10)
+        self.assertEqual(self.fixture.notifications[-1]["price"], "7.00")
+        self.assertEqual(len(self.fixture.notifications), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

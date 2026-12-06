@@ -20,6 +20,7 @@ import unicodedata
 
 from catalog_rules import TIER_LABELS, pricing_window
 import product_filter
+from shop_catalog import BASE_16688, is_16688_offer
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -32,7 +33,10 @@ ABANDONED_AFTER = 120
 SERVER_FIELDS = ("sender", "host", "port", "security")
 CONFIG_FIELDS = ("recipient", *SERVER_FIELDS, "enabled", "secret")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-LATEST_ALERT_TITLES = "o.title AS inventory_title,q.title AS quoted_title"
+PLATFORM_16688_DISABLED = "16688 已关闭"
+LATEST_ALERT_FIELDS = """o.title AS inventory_title,q.title AS quoted_title,
+    o.url AS inventory_url,o.scope AS inventory_scope,o.is_16688 AS inventory_is_16688,
+    q.url AS quoted_url,q.scope AS quoted_scope,q.is_16688 AS quoted_is_16688"""
 ALERT_TITLE_JOINS = """LEFT JOIN offers o ON o.id=COALESCE(a.inventory_offer_id,e.inventory_offer_id)
     LEFT JOIN offers q ON q.id=COALESCE(a.price_offer_id,e.price_offer_id)"""
 
@@ -176,6 +180,22 @@ def configure(db, recipient, sender, host, port, security, enabled, password=Non
 
 def enabled(db):
     return db.execute("SELECT enabled FROM email_preferences WHERE id=1").fetchone()[0] == 1
+
+
+def alerts_16688_enabled(db):
+    setting = db.execute("SELECT enabled FROM platform_options WHERE host=?",
+                         (BASE_16688.removeprefix("https://"),)).fetchone()
+    return setting is not None and setting[0] == 1
+
+
+def is_16688_alert(row):
+    alert = dict(row)
+    if is_16688_offer(alert) or is_16688_offer({"url": product_filter.key_for(alert)[0]}):
+        return True
+    return any(is_16688_offer({"url": alert.get(f"{side}_url"),
+                               "scope": alert.get(f"{side}_scope"),
+                               "is_16688": alert.get(f"{side}_is_16688")})
+               for side in ("inventory", "quoted"))
 
 
 def needs_initial_alert(db, key):
@@ -323,7 +343,7 @@ def _prepare_batch(connect, revision, config, now_fn, stopped):
         rows = db.execute(f"""SELECT a.id,a.product_key,a.tier,a.price,a.title,a.shop,a.source,a.url,a.reason,a.expires_at,
             rules.threshold,rules.inclusive,rules.enabled,s.in_stock,s.price AS current_price,
             e.inventory_offer_id,o.stock AS current_stock,o.seen,o.price AS inventory_price,o.min_qty,
-            {LATEST_ALERT_TITLES},o.listed_at,o.currency AS inventory_currency,
+            {LATEST_ALERT_FIELDS},o.listed_at,o.currency AS inventory_currency,
             q.price AS quoted_price,q.currency AS quoted_currency,q.stock AS quoted_stock,
             q.seen AS quoted_seen,q.source_stale AS quoted_stale
             FROM email_delivery e JOIN market_alerts a ON a.id=e.alert_id
@@ -333,9 +353,13 @@ def _prepare_batch(connect, revision, config, now_fn, stopped):
             WHERE e.state='claimed' AND e.attempted_round=? AND e.confirmed_round=?
             ORDER BY a.tier,CAST(a.price AS REAL),a.id""", (revision, revision)).fetchall()
         blocked = product_filter.blocked_keys(db)
+        enabled_16688 = alerts_16688_enabled(db)
         selected, excluded = [], []
         for row in rows:
-            reason = product_filter.alert_exclusion(db, row, blocked=blocked)
+            if not enabled_16688 and is_16688_alert(row):
+                reason = PLATFORM_16688_DISABLED
+            else:
+                reason = product_filter.alert_exclusion(db, row, blocked=blocked)
             result = ("closed", reason) if reason else _invalid_quote(row, now)
             if result is not None:
                 excluded.append((*result, row["id"]))

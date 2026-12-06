@@ -45,13 +45,15 @@ class Fixture:
         self.delivery_results = []
 
     def build(self):
-        return monitor_core.Monitor(
+        monitor = monitor_core.Monitor(
             self.path,
             fetch=self.offline_fetch,
             starter_shops=(("测试店铺", SHOP),),
             notifier=self.notified,
             clock=lambda: self.moment,
         )
+        monitor.set_platform_16688_enabled(True)
+        return monitor
 
     def offline_fetch(self, url, payload=None):
         if url.endswith("/shopApi/goods/detail") and isinstance(payload, dict):

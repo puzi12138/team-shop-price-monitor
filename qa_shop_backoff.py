@@ -8,6 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.request import Request
 
 from public_fetch import CATALOG_PAUSE_SECONDS, LDXP_REQUEST_INTERVAL, PublicFetch
 
@@ -67,6 +68,32 @@ class CatalogBackoffTests(unittest.TestCase):
             self.fetch.check('https://www.wzyp.cn/shop/example')
             wait.assert_called_once_with(LDXP_REQUEST_INTERVAL)
             self.assertEqual(self.now, 1_800_000_000.0 + LDXP_REQUEST_INTERVAL)
+
+    def test_platform_filter_rechecks_before_redirect_and_after_waiting(self):
+        enabled = False
+        self.fetch.allow_url = lambda url: enabled or "16688.com.cn" not in url
+        redirected = Request("https://example.org/shop/start")
+        with patch("public_fetch.socket.getaddrinfo") as dns:
+            with self.assertRaisesRegex(RuntimeError, "采样已关闭"):
+                self.fetch(OTHER_STORE)
+            with self.assertRaisesRegex(RuntimeError, "采样已关闭"):
+                self.fetch.redirect_request(redirected, None, 302, "Found", {}, OTHER_STORE)
+            dns.assert_not_called()
+
+        enabled = True
+        self.fetch.check(OTHER_STORE)
+        original_slot = self.fetch.last_access["www.16688.com.cn"]
+
+        def disable_while_waiting(seconds):
+            nonlocal enabled
+            enabled = False
+            self.now += seconds
+
+        with patch("public_fetch.time.sleep", side_effect=disable_while_waiting):
+            with self.assertRaisesRegex(RuntimeError, "采样已关闭"):
+                self.fetch(OTHER_STORE)
+        self.fetch.opener.open.assert_not_called()
+        self.assertEqual(self.fetch.last_access["www.16688.com.cn"], original_slot)
 
     def test_ordinary_html_keeps_existing_behavior(self):
         for url, data, headers in (

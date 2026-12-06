@@ -39,6 +39,7 @@ class CatalogueRotationTests(unittest.TestCase):
         self.enterContext(patch("monitor_core.fetch_priceai", return_value=([], [], [])))
         self.enterContext(patch("monitor_core.discover_shop", side_effect=self.catalogue))
         self.monitor = self.reopen()
+        self.monitor.set_platform_16688_enabled(True)
         self.monitor.set_shop("暂停中", PAUSED_SHOP, enabled=False)
 
     def reopen(self):
