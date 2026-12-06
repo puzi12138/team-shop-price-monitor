@@ -1,5 +1,6 @@
-"""Check a merchant catalogue that returns HTTP 200 on an explicit rate limit."""
+"""Exercise public catalogue transfer and rate limits."""
 
+import gzip
 import io
 import threading
 import time
@@ -80,6 +81,27 @@ class CatalogBackoffTests(unittest.TestCase):
                 self.assertEqual(self.fetch(url, data)[2], b"<html></html>")
         self.assertEqual(self.paused, {})
 
+    def test_compressed_catalogue_response_is_decoded(self):
+        headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+        body = b'{"data":{"list":[]}}'
+        self.fetch.opener.open.return_value = response(CATALOGUE, headers, gzip.compress(body))
+        self.assertEqual(self.fetch(CATALOGUE, {"token": "first"}), (CATALOGUE, "application/json", body))
+        request = self.fetch.opener.open.call_args.args[0]
+        self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+
+    def test_compressed_response_has_bounded_transfer_and_expansion(self):
+        headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+        self.fetch.limit = 32
+        for body, detail in (
+            (bytes(self.fetch.limit + 1), "单页超过读取上限"),
+            (gzip.compress(b" " * 1024), "单页解压后超过读取上限"),
+            (b"invalid gzip", "无法解压页面响应"),
+        ):
+            with self.subTest(detail=detail):
+                self.fetch.opener.open.return_value = response(CATALOGUE, headers, body)
+                with self.assertRaisesRegex(ValueError, detail):
+                    self.fetch(CATALOGUE, {"token": "first"})
+
     def test_waiting_chain_workers_share_a_slot_while_other_platform_can_read(self):
         waiting = threading.Event()
         release = threading.Event()
@@ -135,3 +157,32 @@ class CatalogBackoffTests(unittest.TestCase):
             monitor.delay_host("wzyp.cn", time.time() - 1)
             restarted = Monitor(folder, starter_shops=())
             self.assertEqual(restarted.interval_for("wzyp.cn"), 2.0)
+
+    def test_recovery_needs_fresh_catalogue_after_a_full_quiet_day(self):
+        from datetime import datetime, timezone
+        from tempfile import TemporaryDirectory
+        from monitor_core import LDXP_RECOVERY_SECONDS, Monitor
+
+        clock = lambda: datetime.fromtimestamp(self.now, timezone.utc)
+        with TemporaryDirectory() as folder:
+            monitor = Monitor(folder, starter_shops=(), clock=clock)
+            scope = "https://ldxp.cn/shop/Test"
+            rows = [dict(title="普通商品")]
+            until = self.now + 600
+            monitor.delay_host("www.wzyp.cn", until)
+            self.now = until + LDXP_RECOVERY_SECONDS - 1
+            monitor._record(scope, "Test", rows, [], next_page=1)
+            self.assertEqual(monitor.interval_for("wzyp.cn"), 3.0)
+            self.now += 1
+            monitor = Monitor(folder, starter_shops=(), clock=clock)
+            monitor._record(scope, "Test", [], [], next_page=1)
+            monitor._record(scope, "Test", rows, [], next_page=1, failed=True)
+            monitor._record(scope, "Test", rows, [], next_page=1, supplement=True)
+            monitor._record("https://catfk.com/shop/Test", "Test", rows, [], next_page=1)
+            self.assertEqual(monitor.interval_for("ldxp.cn"), 3.0)
+            monitor._record(scope, "Test", rows, [], next_page=1)
+            self.assertEqual(monitor.interval_for("wzyp.cn"), 2.0)
+            monitor.delay_host("ldxp.cn", self.now + 3600)
+            monitor._record(scope, "Test", rows, [], next_page=1)
+            self.assertEqual(monitor.cooldown("wzyp.cn"), self.now + 3600)
+            self.assertEqual(monitor.interval_for("ldxp.cn"), 3.0)

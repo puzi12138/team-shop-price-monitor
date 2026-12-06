@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -146,6 +147,73 @@ class CatalogueRotationTests(unittest.TestCase):
             self.monitor.refresh()
         self.assertIn(added, self.calls)
         self.assertEqual(self.monitor.latest_round()[0]["completed_at"], self.now.timestamp())
+
+    def test_details_of_completed_platform_overlap_other_catalogues_without_duplicate_requests(self):
+        self.chain_capacity = 3
+        chain_started, detail_finished, overlapped = Event(), Event(), Event()
+        checked = []
+        title = "10x Team 三车 上车后5小时踢"
+        ranked = dict(title=title, price=9, stock=True, shop="另一平台",
+                      url="https://www.16688.com.cn/goods/G1002")
+        alternatives = [
+            ranked,
+            dict(ranked, url="https://16688.store/goods/g1002?utm_source=priceai"),
+            dict(ranked, url="https://16688.store/goods/g1001?utm_source=priceai"),
+        ]
+
+        def catalogue(seed, fetch):
+            if seed["url"] == PORTABLE_SHOP:
+                chain_started.set()
+                if detail_finished.wait(3):
+                    overlapped.set()
+            return self.catalogue(seed, fetch)
+
+        def detail(quote, _fetch):
+            checked.append(quote["url"])
+            if chain_started.is_set():
+                detail_finished.set()
+            return dict(quote, price=8, shop_url=OTHER_SHOP), ""
+
+        with (patch("monitor_core.fetch_priceai", return_value=(alternatives, [], [])),
+              patch("monitor_core.discover_shop", side_effect=catalogue),
+              patch("monitor_core.confirm_product", side_effect=detail)):
+            self.monitor.refresh()
+        self.assertTrue(overlapped.is_set())
+        self.assertEqual(checked, [ranked["url"]])
+        self.assertCountEqual(self.calls, [PORTABLE_SHOP, SECOND_SHOP, THIRD_SHOP, OTHER_SHOP])
+        self.assertEqual(self.monitor.trend(3, "total")[-1]["value"], "8.00")
+
+    def test_productive_shops_cover_each_category_before_normal_rotation(self):
+        empty, extra = CHAIN + "/shop/E", CHAIN + "/shop/F"
+        for url in (empty, extra):
+            self.monitor.set_shop(url.rsplit("/", 1)[-1], url)
+
+        def catalogue(seed, _fetch):
+            url = seed["url"]
+            titles = {
+                PORTABLE_SHOP: ("ChatGPT Plus 成品",) * 3,
+                THIRD_SHOP: ("10x Team 三车",),
+                SECOND_SHOP: ("10x Team 头车", "10x Team 二车"),
+                extra: ("ChatGPT Plus 成品",),
+            }
+            key = url.rsplit("/", 1)[-1].lower()
+            rows = [dict(title=title, price=10, stock=True, shop=seed["name"], shop_url=url,
+                         url=f"{CHAIN}/item/{key}{index}")
+                    for index, title in enumerate(titles.get(url, ()))]
+            return rows, []
+
+        with patch("monitor_core.discover_shop", side_effect=catalogue):
+            self.monitor.refresh()
+        ordered = [empty, extra, THIRD_SHOP, SECOND_SHOP, PORTABLE_SHOP]
+        shops = self.monitor._all_shops()
+        queue = deque(shops[url] for url in ordered)
+        self.monitor._prioritise_productive_shops({"wzyp.cn": queue})
+        self.assertEqual([shop["url"] for shop in queue], [SECOND_SHOP, PORTABLE_SHOP, THIRD_SHOP, empty, extra])
+
+        self.monitor.delay_host("wzyp.cn", self.now.timestamp() + 90)
+        queue = deque(shops[url] for url in ordered)
+        self.monitor._prioritise_productive_shops({"wzyp.cn": queue})
+        self.assertEqual([shop["url"] for shop in queue], ordered)
 
     def test_window_close_stops_dispatching_and_discards_incomplete_quote_round(self):
         first_started, finish_request = Event(), Event()

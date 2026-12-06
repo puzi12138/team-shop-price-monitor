@@ -2,6 +2,7 @@ import math
 import re
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -166,11 +167,27 @@ _PARTS = {"半": 30, "一刻": 15, "三刻": 45}
 _MINUTES_PER_UNIT = {"小时": 60, "h": 60, "天": 1440, "分钟": 1, "min": 1}
 
 
+_CACHE_TEXT_LIMIT = 512
+
+
 def _normalized(value):
-    return unicodedata.normalize("NFKC", str(value or "")).translate(_SIMPLIFIED).casefold()
+    text = str(value or "")
+    normalize = _normalize_text if len(text) <= _CACHE_TEXT_LIMIT else _normalize_text.__wrapped__
+    return normalize(text)
+
+
+@lru_cache(maxsize=4096)
+def _normalize_text(text):
+    return unicodedata.normalize("NFKC", text).translate(_SIMPLIFIED).casefold()
 
 
 def _verification_service(text):
+    match = _verification_match if len(text) <= _CACHE_TEXT_LIMIT else _verification_match.__wrapped__
+    return match(text)
+
+
+@lru_cache(maxsize=4096)
+def _verification_match(text):
     if _SMS_ONLY.search(text):
         return True
     service = _SMS_SERVICE.search(text) or (_GET_NUMBER.search(text) and _PHONE_VERIFICATION.search(text))
@@ -183,6 +200,12 @@ def is_verification_service(title):
 
 
 def _non_plus_product(text):
+    match = _non_plus_match if len(text) <= _CACHE_TEXT_LIMIT else _non_plus_match.__wrapped__
+    return match(text)
+
+
+@lru_cache(maxsize=4096)
+def _non_plus_match(text):
     return bool(_PLUS_NOT_DELIVERY.search(text) or _PLUS_PAYMENT_ONLY.search(text)
                 or _PLUS_UNRELATED.search(text) or _OTHER_GPT_PLAN.search(text))
 

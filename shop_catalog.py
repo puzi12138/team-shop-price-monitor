@@ -5,6 +5,7 @@ import json
 import math
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 
@@ -128,6 +129,13 @@ def _query_without_tracking(query):
 
 def product_key(url):
     """Normalize known product links while retaining parameters that can select an offer."""
+    text = str(url or "").strip()
+    normalize = _product_key if len(text) <= 2048 else _product_key.__wrapped__
+    return normalize(text)
+
+
+@lru_cache(maxsize=8192)
+def _product_key(url):
     parts = urlsplit(_url(url))
     host = parts.hostname
     if not host:

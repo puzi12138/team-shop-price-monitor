@@ -1,11 +1,14 @@
 """Read public shop pages and catalogue APIs with host-level backoff."""
+import gzip
 import ipaddress
 import json
 import re
 import socket
 import time
+import zlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from io import BytesIO
 from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
@@ -125,7 +128,8 @@ class PublicFetch(HTTPRedirectHandler):
         if pointer and self.pointer_cache.get("valid_until", 0) > time.time():
             return self.pointer_cache["response"]
         url = self.check(url)
-        headers = {"User-Agent": "TeamPriceMonitor/1.0", "Accept": "application/json, text/html;q=0.9, */*;q=0.5"}
+        headers = {"User-Agent": "TeamPriceMonitor/1.0", "Accept": "application/json, text/html;q=0.9, */*;q=0.5",
+                   "Accept-Encoding": "gzip"}
         if pointer:
             headers.update(self.pointer_cache.get("validators", {}))
         data = None
@@ -137,9 +141,7 @@ class PublicFetch(HTTPRedirectHandler):
             with self.opener.open(req, timeout=12) as response:
                 if json_data is not None:
                     self._check_catalog_response(url, response.headers)
-                body = response.read(self.limit + 1)
-                if len(body) > self.limit:
-                    raise ValueError("单页超过读取上限")
+                body = self._read_body(response)
                 result = response.url, response.headers.get("Content-Type", ""), body
                 if pointer:
                     control = response.headers.get("Cache-Control", "").lower()
@@ -165,3 +167,17 @@ class PublicFetch(HTTPRedirectHandler):
                 self.configure_cooldown(host, until)
                 raise RuntimeError(f"{host} 返回 HTTP {error.code}，暂停请求至 {datetime.fromtimestamp(until):%m-%d %H:%M}") from error
             raise
+
+    def _read_body(self, response):
+        body = response.read(self.limit + 1)
+        if len(body) > self.limit:
+            raise ValueError("单页超过读取上限")
+        if response.headers.get("Content-Encoding", "").strip().lower() == "gzip":
+            try:
+                with gzip.GzipFile(fileobj=BytesIO(body)) as decoded:
+                    body = decoded.read(self.limit + 1)
+            except (OSError, EOFError, zlib.error) as error:
+                raise ValueError("无法解压页面响应") from error
+            if len(body) > self.limit:
+                raise ValueError("单页解压后超过读取上限")
+        return body

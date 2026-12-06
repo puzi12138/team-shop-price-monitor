@@ -214,9 +214,11 @@ class DesktopMonitor:
         self.last_started = None
         self.last_quote_poll = None
         self.last_alert_poll = 0
+        self.quote_token = None
         self.quote_round = None
         self.quotes = []
         self.quote_rows = {}
+        self.quote_cells = {}
         self.shop_rows = {}
         self.status_rows = {}
         self.alert_rows = {}
@@ -643,8 +645,12 @@ class DesktopMonitor:
         self.sort_column = "hourly_price" if metric == "hourly" else "total_price"
         self.sort_descending = False
         self._update_sort_headings()
-        self._render_quotes()
         self.tabs.select(self.quote_page)
+        try:
+            if not self._reload_quotes():
+                self._render_quotes()
+        except Exception as exc:
+            self._show_activity(f"读取本地报价失败 · {exc}", ERROR)
         self.quote_table.yview_moveto(0)
         self.quote_table.xview_moveto(0)
         top_rows = self.quote_table.get_children()
@@ -941,15 +947,55 @@ class DesktopMonitor:
         else:
             rows.sort(key=lambda row: str(row.get(self.sort_column) or "").casefold(),
                       reverse=self.sort_descending)
-        selected = self._selected(self.quote_table, self.quote_rows)
-        self.quote_rows = self._update_table(self.quote_table, rows, _quote_key(selected) if selected else None,
-                                            _quote_key, self._quote_values,
-                                            lambda row: "available" if row.get("stock") is True else "unconfirmed")
+        self._update_quote_table(rows)
         stamp = self.quote_round and self.quote_round.get("started_at")
         batch_time = datetime.fromtimestamp(stamp, BEIJING).strftime("%m-%d %H:%M:%S") if stamp else ""
-        self.quote_count.set(f"本轮 {batch_time}  ·  显示 {len(rows)} / {len(self.quotes)} 条" if stamp
-                             else "等待本轮报价")
-        self._quote_selection()
+        count_text = f"本轮 {batch_time}  ·  显示 {len(rows)} / {len(self.quotes)} 条" if stamp else "等待本轮报价"
+        if self.quote_count.get() != count_text:
+            self.quote_count.set(count_text)
+
+    def _update_quote_table(self, rows):
+        table = self.quote_table
+        old_rows = self.quote_rows
+        previous = {_quote_key(row): (item, offset) for offset, (item, row) in enumerate(old_rows.items())}
+        selected = self._selected(table, old_rows)
+        top, _ = table.yview()
+        left, _ = table.xview()
+        index, cells = {}, {}
+
+        for offset, row in enumerate(rows):
+            stock_tag = "available" if row.get("stock") is True else "unconfirmed"
+            match = previous.pop(_quote_key(row), None)
+            tags = ("alternate", stock_tag) if offset % 2 else (stock_tag,)
+            if match is None:
+                values = self._quote_values(row)
+                item = table.insert("", "end", values=values, tags=tags)
+            else:
+                item, old_offset = match
+                old = old_rows[item]
+                old_values = self.quote_cells[item]
+                values = old_values if old == row else self._quote_values(row)
+                changes = {}
+                if old_values != values:
+                    changes["values"] = values
+                if old_offset % 2 != offset % 2 or (old.get("stock") is True) != (row.get("stock") is True):
+                    changes["tags"] = tags
+                if changes:
+                    table.item(item, **changes)
+            index[item] = row
+            cells[item] = values
+
+        removed = old_rows.keys() - index.keys()
+        if removed:
+            table.delete(*removed)
+        order = tuple(index)
+        if old_rows and order != tuple(old_rows):
+            table.set_children("", *order)
+            table.yview_moveto(top)
+            table.xview_moveto(left)
+        self.quote_rows, self.quote_cells = index, cells
+        if selected != self._selected(table, index):
+            self._quote_selection()
 
     @staticmethod
     def _quote_values(row):
@@ -984,7 +1030,8 @@ class DesktopMonitor:
         if self.tabs.select() == str(self.history_page):
             self.history_page.reload(reset=False)
         try:
-            self._reload_quotes()
+            if self.tabs.select() == str(self.quote_page):
+                self._reload_quotes()
             self._reload_shops()
             selected = self._selected(self.status_table, self.status_rows)
             self.status_rows = self._update_table(self.status_table, self.api.statuses(),
@@ -999,12 +1046,20 @@ class DesktopMonitor:
 
     def _reload_quotes(self):
         self.last_quote_poll = monotonic()
-        state, quotes = self.api.latest_round()
+        if read_changed := getattr(self.api, "latest_round_if_changed", None):
+            self.quote_token, result = read_changed(self.quote_token)
+            if result is None:
+                return False
+            state, quotes = result
+        else:
+            state, quotes = self.api.latest_round()
         changed = quotes != self.quotes or state != self.quote_round
         self.quote_round = state
         if changed or not self.quote_count.get():
             self.quotes = quotes
             self._render_quotes()
+            return True
+        return False
 
     def _tab_changed(self, _):
         page = self.tabs.select()
@@ -1401,6 +1456,7 @@ class DesktopMonitor:
             self.events.put(("done", result))
 
     def _tick(self):
+        quotes_reported = False
         try:
             while True:
                 kind, message = self.events.get_nowait()
@@ -1414,19 +1470,23 @@ class DesktopMonitor:
                     self._finish_blocklist(kind, message)
                     continue
                 self._show_activity(message, ERROR if kind == "refresh_error" else ACCENT)
+                if kind == "report":
+                    quotes_reported = True
                 if kind in ("done", "refresh_error"):
                     self.refreshing = False
                     self.refresh_button.configure(state="normal", text="立即刷新")
                     self._reload_saved()
+                    quotes_reported = False
                     if self.refresh_requested:
                         self._start_refresh()
         except Empty:
             pass
-        # Read the local table as a scan progresses. This never requests another shop page.
+        # Show newly committed shop results on the next UI tick. The polling fallback
+        # covers clock changes, detail checks and scans run in another window.
         if self.quote_table.winfo_ismapped() and self.last_quote_poll is not None:
             active = self.refreshing or (self.quote_round and self.quote_round["completed_at"] is None)
             interval = 0.5 if active else 3
-            if monotonic() - self.last_quote_poll >= interval:
+            if quotes_reported or monotonic() - self.last_quote_poll >= interval:
                 try:
                     self._reload_quotes()
                 except Exception as exc:

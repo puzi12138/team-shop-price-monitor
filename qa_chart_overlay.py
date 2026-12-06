@@ -1,6 +1,7 @@
 """Exercise the four-curve dashboard on the platform Tk runtime."""
 
 from datetime import datetime, timedelta
+import gc
 from types import SimpleNamespace
 from unittest.mock import patch
 import tkinter as tk
@@ -65,8 +66,16 @@ class TrendDashboardTests(unittest.TestCase):
         self.addCleanup(self.clock.stop)
         self.window = tk.Tk()
         self.window.geometry("1010x650+2+2")
-        self.addCleanup(self.window.destroy)
+        self.addCleanup(self.close_window)
         self.build_view()
+
+    def close_window(self):
+        for pending in self.window.tk.splitlist(self.window.tk.call("after", "info")):
+            self.window.tk.call("after", "cancel", pending)
+        self.window.destroy()
+        self.view = self.canvas = self.window = None
+        # Tcl objects must be finalized on the thread that created the window.
+        gc.collect()
 
     def build_view(self, **options):
         self.view = chart.TrendView(self.window, self.query, round, self.launch.append, self.show_quote, **options)

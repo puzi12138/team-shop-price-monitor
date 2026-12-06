@@ -1,5 +1,6 @@
 """Offline checks for live quote-table revisions and history."""
 
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -7,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from monitor_core import BEIJING, PRICEAI, Monitor
+from portable_shops import PortableShops
 from price_source import fetch_priceai
 
 
@@ -64,6 +66,127 @@ class QuoteRoundTests(unittest.TestCase):
         self.assertEqual(len(self.monitor.history(first)), 1)
         self.assertEqual(len(self.monitor.history(rows[0])), 2)
         self.assertEqual(len(self.monitor.latest()), 2)
+
+    def test_conditional_poll_skips_query_and_format_when_quote_data_unchanged(self):
+        token, empty = self.monitor.latest_round_if_changed()
+        self.assertEqual(empty, (None, []))
+        with patch.object(self.monitor, "_read_latest_round", side_effect=AssertionError("read full table")):
+            self.assertEqual(self.monitor.latest_round_if_changed(token), (token, None))
+
+        revision = self.monitor._begin_quote_round()
+        row = offer("G1001")
+        self.monitor._record(FIRST, "A", [row], [], quote_revision=revision)
+        token, snapshot = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(snapshot, self.monitor.latest_round())
+        with patch.object(self.monitor, "_format_quotes", side_effect=AssertionError("format full table")):
+            with self.monitor.connect() as db:
+                db.execute("UPDATE shops SET last_visit=100 WHERE url=?", (FIRST,))
+            self.assertEqual(self.monitor.latest_round_if_changed(token), (token, None))
+
+        self.monitor._record(FIRST, "A", [dict(row, price=11)], [], quote_revision=revision)
+        token, (state, changed) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(state["revision"], revision)
+        self.assertEqual(changed[0]["price"], "11.00")
+        self.finish(revision)
+        token, (state, changed) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(state["completed_at"], self.now.timestamp())
+        self.assertEqual(changed, self.monitor.latest_round()[1])
+
+    def test_conditional_poll_keeps_version_and_data_in_one_read_snapshot(self):
+        revision = self.monitor._begin_quote_round()
+        row = offer("G1001")
+        self.monitor._record(FIRST, "A", [row], [], quote_revision=revision)
+        read = self.monitor._read_latest_round
+        url = row["url"]
+
+        def update_during_read(db):
+            with self.monitor.connect() as writer:
+                writer.execute("UPDATE offers SET price='7.00' WHERE url=?", (url,))
+            return read(db)
+
+        with patch.object(self.monitor, "_read_latest_round", side_effect=update_during_read):
+            token, (_, snapshot) = self.monitor.latest_round_if_changed()
+        self.assertEqual(snapshot[0]["price"], "12.00")
+        token, (_, changed) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(changed[0]["price"], "7.00")
+
+        with self.monitor.connect() as db:
+            db.execute("UPDATE offers SET price='2.00' WHERE url=?", (url,))
+            db.rollback()
+        self.assertEqual(self.monitor.latest_round_if_changed(token), (token, None))
+
+    def test_conditional_poll_detects_external_portable_shop_and_local_exclusions(self):
+        path = Path(self.folder) / "shops.json"
+        path.write_text(json.dumps({"shops": [{"url": FIRST}]}), encoding="utf-8")
+        self.monitor = Monitor(self.folder, clock=lambda: self.now, starter_shops=(("A", FIRST),),
+                               shop_list=path)
+        revision = self.monitor._begin_quote_round()
+        row = offer("G1001")
+        self.monitor._record(FIRST, "A", [row], [], quote_revision=revision)
+        self.finish(revision)
+        token, (_, initial) = self.monitor.latest_round_if_changed()
+        self.assertEqual(len(initial), 1)
+
+        PortableShops(path).toggle(FIRST, False)
+        token, (_, disabled) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(disabled, [])
+        PortableShops(path).toggle(FIRST, True)
+        token, (_, enabled) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(enabled, initial)
+
+        another = self.new_monitor()
+        another.set_offer_blocked(row)
+        token, (_, blocked) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(blocked, [])
+        another.set_offer_blocked(row, False)
+        token, (_, unblocked) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(unblocked, initial)
+
+    def test_conditional_poll_updates_time_based_fields(self):
+        revision = self.monitor._begin_quote_round()
+        rows = [
+            offer("G1001", title="5x Team 二车 2026/12/04 15:01踢"),
+            offer("G1002"),
+            offer("G1003", title="5x Team 二车 2026/12/04 15:01以前踢"),
+        ]
+        self.monitor._record(FIRST, "A", rows, [], quote_revision=revision)
+        self.finish(revision)
+        token, (_, snapshot) = self.monitor.latest_round_if_changed()
+        self.assertTrue(all(row["stock"] for row in snapshot))
+        self.assertIn("到期待核", next(row["status"] for row in snapshot if row["url"].endswith("G1003")))
+        self.now += timedelta(seconds=30)
+        self.assertEqual(self.monitor.latest_round_if_changed(token), (token, None))
+
+        self.now += timedelta(seconds=30)
+        token, (_, expired) = self.monitor.latest_round_if_changed(token)
+        self.assertIsNone(expired[0]["stock"])
+        self.assertIn("已到期", expired[0]["status"])
+        self.assertIn("已到期", next(row["status"] for row in expired if row["url"].endswith("G1003")))
+        self.now = START + timedelta(minutes=15)
+        token, (_, not_stale_yet) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(not_stale_yet, expired)
+        self.now += timedelta(seconds=1)
+        token, (_, stale) = self.monitor.latest_round_if_changed(token)
+        relative = next(row for row in stale if row["url"].endswith("G1002"))
+        self.assertIn("上次记录", relative["status"])
+        self.assertIsNone(relative["stock"])
+
+        self.now = START
+        _, (_, fresh_again) = self.monitor.latest_round_if_changed(token)
+        self.assertEqual(fresh_again, snapshot)
+
+    def test_conditional_poll_reinterprets_partial_dates_across_midnight(self):
+        self.now = START.replace(hour=23, minute=59)
+        revision = self.monitor._begin_quote_round()
+        row = offer("G1001", title="5x Team 二车 今天24点踢", listed_at=START.isoformat())
+        self.monitor._record(FIRST, "A", [row], [], quote_revision=revision)
+        self.finish(revision)
+        token, (_, [before]) = self.monitor.latest_round_if_changed()
+        self.assertTrue(before["stock"])
+        self.now += timedelta(minutes=1)
+        _, (_, [after]) = self.monitor.latest_round_if_changed(token)
+        self.assertIsNone(after["stock"])
+        self.assertIn("已到期", after["status"])
 
     def test_stale_and_replayed_aggregate_rows_do_not_enter_round_table(self):
         first_revision = self.monitor._begin_quote_round()

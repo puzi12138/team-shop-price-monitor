@@ -29,6 +29,7 @@ STORE = "店铺"
 PORTABLE = "常用清单"
 BEIJING = timezone(timedelta(hours=8))
 SCAN_WORKERS = 6
+LDXP_RECOVERY_SECONDS = 24 * 60 * 60
 # Kept for compatibility with older local QA imports. The current scheduler
 # does not use a wall-clock cutoff and completes the enabled-shop queue.
 ROUND_BUDGET_SECONDS = 240
@@ -172,6 +173,7 @@ class Monitor:
             migrated = self._uncategorize_excluded_offers(db)
             product_filter.init_tables(db)
             market_metrics.init_metrics(db)
+            self._init_quote_view_version(db)
             if migrated:
                 market_metrics.cancel_excluded_alerts(db)
             # An inherited live cooldown is evidence of a platform response
@@ -289,13 +291,17 @@ class Monitor:
             db.close()
 
     def cooldown(self, host):
+        with self.connect() as db:
+            return self._cooldown_until(db, host)
+
+    @staticmethod
+    def _cooldown_until(db, host):
         group = platform_host(host)
         known_hosts = PLATFORM_SHOP_API | PLATFORM_16688
         names = tuple(name for name in known_hosts if platform_host(name) == group) or (group,)
         placeholders = ",".join("?" for _ in names)
-        with self.connect() as db:
-            until, = db.execute(f"SELECT max(until) FROM cooldown WHERE host IN ({placeholders})", names).fetchone()
-            return until or 0
+        until, = db.execute(f"SELECT max(until) FROM cooldown WHERE host IN ({placeholders})", names).fetchone()
+        return until or 0
 
     def delay_host(self, host, until):
         host = platform_host(host)
@@ -388,12 +394,10 @@ class Monitor:
     def import_shops(self, file_path):
         entries = saved_merchants(file_path)
         with self.connect() as db:
-            before = db.total_changes
-            for url, name in entries.items():
-                seed = {"name": name, "url": url}
-                db.execute("""INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed)
-                    VALUES(?,?,1,'网页导入',?)""", (url, name, json.dumps(seed, ensure_ascii=False)))
-            return db.total_changes - before
+            return db.executemany("""INSERT OR IGNORE INTO shops(url,name,enabled,origin,seed)
+                VALUES(?,?,1,'网页导入',?)""",
+                ((url, name, json.dumps({"name": name, "url": url}, ensure_ascii=False))
+                 for url, name in entries.items())).rowcount
 
     def statuses(self):
         with self.connect() as db:
@@ -513,6 +517,12 @@ class Monitor:
                 message = (previous[0] + " · " if previous else "") + f"另核实 {count} 条商品详情"
             db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)", (scope, name, message, checked))
             if source == STORE and not supplement and next_page is not None:
+                # Only a freshly parsed, nonempty catalogue can restore normal
+                # pacing. A concurrent or renewed limit takes precedence.
+                if rows and not failed and catalogue_host(scope) == "wzyp.cn":
+                    until = self._cooldown_until(db, "wzyp.cn")
+                    if until and sampled.timestamp() >= until + LDXP_RECOVERY_SECONDS:
+                        db.execute("UPDATE platform_state SET limited=0 WHERE host='wzyp.cn' AND limited=1")
                 if portable:
                     db.execute("UPDATE portable_shop_progress SET next_page=?,next_page_size=? WHERE url=?",
                                (next_page, next_page_size, scope))
@@ -668,20 +678,35 @@ class Monitor:
     def _prioritise_productive_shops(self, queues):
         cutoff = (self.clock().astimezone(BEIJING) - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
         with self.connect() as db:
-            productive = db.execute("""SELECT scope,MAX(checked_at) AS checked_at,COUNT(*) AS stocked
-                FROM offers WHERE source=? AND seen=1 AND stock=1 AND checked_at>=?
-                GROUP BY scope ORDER BY stocked DESC,checked_at DESC,scope""", (STORE, cutoff)).fetchall()
-        priorities = {url: index for index, (url, stamp, _) in enumerate(productive)}
-        checked_times = {url: datetime.fromisoformat(stamp).replace(tzinfo=BEIJING).timestamp()
-                         for url, stamp, _ in productive}
+            productive = db.execute(f"""SELECT o.scope,o.tier,MAX(o.checked_at),COUNT(*)
+                FROM offers o JOIN last_comparison c ON c.offer_id=o.id
+                WHERE o.source=? AND o.seen=1 AND o.stock=1 AND o.checked_at>=? AND c.total=1
+                  AND {product_filter.CURRENT_OFFER} GROUP BY o.scope,o.tier""", (STORE, cutoff)).fetchall()
+        stock_by_shop = {}
+        checked_times = {}
+        for url, tier, stamp, count in productive:
+            stock_by_shop.setdefault(url, {})[tier] = count
+            checked = datetime.fromisoformat(stamp).replace(tzinfo=BEIJING).timestamp()
+            checked_times[url] = max(checked, checked_times.get(url, 0))
         for host, queue in queues.items():
             until = self.cooldown(host)
-            # If this host recently hit a limit, give its least recently attempted shops first access.
-            candidates = (shop for shop in queue if shop["url"] in priorities and checked_times[shop["url"]] >= until)
-            first = min(candidates, key=lambda shop: priorities[shop["url"]], default=None)
-            if first is not None:
+            # After a pause, shops checked before that limit keep their normal rotation.
+            candidates = [shop for shop in queue
+                          if shop["url"] in checked_times and checked_times[shop["url"]] >= until]
+            uncovered = set().union(*(stock_by_shop[shop["url"]] for shop in candidates))
+            promoted = []
+
+            def coverage(shop):
+                counts = stock_by_shop[shop["url"]]
+                tiers = uncovered.intersection(counts)
+                return len(tiers), sum(counts[tier] for tier in tiers), checked_times[shop["url"]]
+
+            while uncovered:
+                first = max(candidates, key=coverage)
+                uncovered.difference_update(stock_by_shop[first["url"]])
                 queue.remove(first)
-                queue.appendleft(first)
+                promoted.append(first)
+            queue.extendleft(reversed(promoted))
 
     def _shop_enabled(self, shop):
         if shop["origin"] == PORTABLE:
@@ -703,6 +728,12 @@ class Monitor:
             raise RuntimeError("窗口已关闭，采样已停止")
         return self.fetch(*args, **kwargs)
 
+    def _scan_details(self, quotes, seeds, scanned_products, revision):
+        observed = []
+        notes = self._confirm_missing(quotes, seeds, scanned_products, observed, self._fetch_in_round,
+                                      quote_revision=revision)
+        return notes, observed
+
     def close(self):
         self._closed.set()
 
@@ -719,14 +750,18 @@ class Monitor:
         quotes, seeds, agg_notes = [], [], []
         aggregate_failed = False
         aggregate_at = None
+        details_by_host = {}
+        detail_notes = {}
+        native_hosts = PLATFORM_16688 | PLATFORM_SHOP_API
 
         with ThreadPoolExecutor(max_workers=SCAN_WORKERS, thread_name_prefix="catalogue") as pool:
             snapshot = pool.submit(self._scan_priceai)
             running = {}
+            confirmations = {}
             busy = set()
             while not self._closed.is_set():
                 for _ in range(len(host_order)):
-                    if len(running) + (snapshot is not None) >= SCAN_WORKERS:
+                    if len(busy) + (snapshot is not None) >= SCAN_WORKERS:
                         break
                     host = host_order.popleft()
                     host_order.append(host)
@@ -751,7 +786,23 @@ class Monitor:
                         busy.add(host)
                         break
 
-                pending = set(running)
+                # Generic catalogue pages can redirect to another host. Wait
+                # for those pages to finish so a redirect cannot cause a second
+                # check of an item the catalogue already covered.
+                generic_catalogue_pending = (any(queue and host not in native_hosts for host, queue in queues.items())
+                                             or any(entry[0] not in native_hosts for entry in running.values()))
+                if not generic_catalogue_pending:
+                    for host, ranked in list(details_by_host.items()):
+                        if len(busy) >= SCAN_WORKERS:
+                            break
+                        if host in busy or queues.get(host):
+                            continue
+                        future = pool.submit(self._scan_details, ranked, seeds, scanned_products.copy(), quote_revision)
+                        confirmations[future] = host
+                        busy.add(host)
+                        del details_by_host[host]
+
+                pending = set(running) | confirmations.keys()
                 if snapshot is not None:
                     pending.add(snapshot)
                 if not pending:
@@ -775,12 +826,23 @@ class Monitor:
                         known_hosts = set(queues)
                         self._queue_catalogues(shops, queues, queued)
                         host_order.extend(host for host in queues if host not in known_hosts)
+                        for quote in quotes:
+                            if url := quote.get("url"):
+                                details_by_host.setdefault(catalogue_host(url), []).append(quote)
                     except Exception as error:
                         quotes, seeds, agg_notes = [], [], [error]
+                        details_by_host.clear()
                         aggregate_failed = True
                     snapshot = None
 
                 for future in completed:
+                    if future in confirmations:
+                        host = confirmations.pop(future)
+                        busy.remove(host)
+                        notes, confirmed = future.result()
+                        detail_notes[host] = notes
+                        observed.extend(confirmed)
+                        continue
                     host, shop, seed, started = running.pop(future)
                     busy.remove(host)
                     url = shop["url"]
@@ -813,10 +875,11 @@ class Monitor:
             return None
         deferred = {url: host for url, host in deferred.items() if url not in visited}
         with self.connect() as db:
-            db.executemany("UPDATE offers SET seen=0 WHERE scope=?", [(url,) for url in deferred])
+            db.executemany("""UPDATE offers SET seen=0 WHERE scope=?
+                AND id NOT IN (SELECT offer_id FROM quote_round_offers)""", [(url,) for url in deferred])
         agg_notes = list(agg_notes)
-        agg_notes.extend(self._confirm_missing(quotes, seeds, scanned_products, observed, self._fetch_in_round,
-                                               quote_revision=quote_revision))
+        for host in dict.fromkeys(catalogue_host(quote["url"]) for quote in quotes if quote.get("url")):
+            agg_notes.extend(detail_notes.get(host, ()))
         for host, until in host_pauses.items():
             count = sum(host == deferred_host for deferred_host in deferred.values())
             if count:
@@ -976,25 +1039,78 @@ class Monitor:
                 ORDER BY o.seen DESC, o.checked_at DESC, o.tier, o.shop, o.title""")]
         return self._format_quotes(rows)
 
+    @staticmethod
+    def _init_quote_view_version(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS quote_view_version(
+            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)""")
+        db.execute("INSERT OR IGNORE INTO quote_view_version VALUES(1,0)")
+        # Only writes affecting the quote projection invalidate its snapshot.
+        # The counter advances in the writer's own transaction, including from
+        # another process, and rolls back with the underlying change.
+        for table in ("quote_round", "quote_round_offers", "offers", "shops", "last_comparison",
+                      "blocked_products", "original_verification_services"):
+            for operation in ("INSERT", "UPDATE", "DELETE"):
+                event = "UPDATE OF url,enabled" if table == "shops" and operation == "UPDATE" else operation
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS quote_view_{table}_{operation}
+                    AFTER {event} ON {table} BEGIN
+                    UPDATE quote_view_version SET revision=revision+1 WHERE id=1;
+                    END""")
+
+    @staticmethod
+    def _read_latest_round(db):
+        state = db.execute("""SELECT revision,started_at,completed_at FROM quote_round
+            WHERE id=1 AND discarded=0""").fetchone()
+        if state is None:
+            return None, []
+        complete = state["completed_at"] is not None
+        rows = [dict(r) for r in db.execute(f"""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
+            c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
+            FROM quote_round_offers q JOIN offers o ON o.id=q.offer_id LEFT JOIN shops s ON o.scope=s.url
+            LEFT JOIN last_comparison c ON c.offer_id=o.id AND ?
+            WHERE {product_filter.CURRENT_OFFER} AND o.seen=1 AND o.source_stale=0
+            ORDER BY o.checked_at DESC,o.tier,o.shop,o.title""", (complete,))]
+        return dict(state), rows
+
     def latest_round(self):
         """Read one consistent quote-table revision, including live rows during a scan."""
         with self.connect() as db:
             db.execute("BEGIN")
-            state = db.execute("""SELECT revision,started_at,completed_at FROM quote_round
-                WHERE id=1 AND discarded=0""").fetchone()
-            if state is None:
-                return None, []
-            active = state["completed_at"] is None
-            rows = [dict(r) for r in db.execute(f"""SELECT o.*,s.enabled,c.total AS trend_total,c.hourly AS trend_hourly,
-                c.reason AS trend_reason,c.hourly_reason AS trend_hourly_reason,c.checked_at AS trend_checked_at
-                FROM quote_round_offers q JOIN offers o ON o.id=q.offer_id LEFT JOIN shops s ON o.scope=s.url
-                LEFT JOIN last_comparison c ON c.offer_id=o.id AND ?
-                WHERE {product_filter.CURRENT_OFFER} AND o.seen=1 AND o.source_stale=0
-                ORDER BY o.checked_at DESC,o.tier,o.shop,o.title""", (not active,))]
-        return dict(state), self._format_quotes(rows, table=True, active=active)
+            state, rows = self._read_latest_round(db)
+        if rows:
+            rows = self._format_quotes(rows, table=True, active=state["completed_at"] is None)
+        return state, rows
 
-    def _format_quotes(self, rows, *, table=False, active=False):
-        now = self.clock().astimezone(BEIJING)
+    def _quote_shop_stamp(self):
+        path = self.portable.path
+        if path is None:
+            return None
+        try:
+            stamp = path.stat()
+        except OSError:
+            return path, None
+        return path, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_size
+
+    def latest_round_if_changed(self, token=None):
+        """Return an opaque token and the quote projection when it needs refreshing."""
+        shops = self._quote_shop_stamp()
+        with self.connect() as db:
+            db.execute("BEGIN")
+            revision = db.execute("SELECT revision FROM quote_view_version WHERE id=1").fetchone()[0]
+            now = self.clock().astimezone(BEIJING)
+            identity = self.db, revision, shops
+            if token is not None:
+                previous, displayed_at, valid_until = token
+                if previous == identity and displayed_at <= now and (valid_until is None or now < valid_until):
+                    return token, None
+            state, rows = self._read_latest_round(db)
+        refresh_times = []
+        if rows:
+            rows = self._format_quotes(rows, table=True, active=state["completed_at"] is None,
+                                       now=now, refresh_times=refresh_times)
+        return (identity, now, min(refresh_times, default=None)), (state, rows)
+
+    def _format_quotes(self, rows, *, table=False, active=False, now=None, refresh_times=None):
+        now = now or self.clock().astimezone(BEIJING)
         cutoff = (now - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
         configured = self.portable.get()
         visible = []
@@ -1003,7 +1119,7 @@ class Monitor:
                 r["enabled"] = configured[r["scope"]]["enabled"]
             if table and r["enabled"] == 0:
                 continue
-            expiry, hours, _ = pricing_window(r["title"], r["listed_at"] or None, now)
+            expiry, hours, deadline = pricing_window(r["title"], r["listed_at"] or None, now)
             r["total_price"], r["hourly_price"] = amounts(r["price"], r["min_qty"], hours)
             # The table polls twice a second. Whole minutes keep a stable row
             # between changes and rounding up preserves inclusive hour cutoffs.
@@ -1016,6 +1132,12 @@ class Monitor:
                 status = "上次记录"
             else:
                 status = ""
+            if refresh_times is not None:
+                if not status:
+                    checked = datetime.fromisoformat(r["checked_at"]).replace(tzinfo=BEIJING)
+                    refresh_times.append(checked + timedelta(minutes=15, seconds=1))
+                if deadline is not None and deadline > now:
+                    refresh_times.append(deadline)
             if active:
                 r["trend_total"] = r["trend_hourly"] = None
                 r["trend_reason"] = r["trend_hourly_reason"] = "本轮采样结束后更新比价结果"
@@ -1032,6 +1154,9 @@ class Monitor:
             if expiry == "已到期":
                 r["stock"] = None
             visible.append(r)
+        if visible and refresh_times is not None:
+            # Estimates and partial dates can change without an exact deadline.
+            refresh_times.append(now.replace(second=0, microsecond=0) + timedelta(minutes=1))
         return visible
 
     def history(self, row):
