@@ -4,9 +4,11 @@ import html
 import json
 import math
 import re
+import zlib
 from datetime import datetime, timezone
 from functools import lru_cache
 from html.parser import HTMLParser
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 
 from catalog_rules import PLUS_TIER, is_verification_service, pricing_window, tier_for
@@ -31,8 +33,47 @@ ITEM_SHOP_API_PATH = re.compile(r"/item/([A-Za-z0-9_-]{1,64})/?\Z", re.I)
 ITEM_KEY = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 MAX_DETAIL_REQUESTS = 8
 PAGE_SIZE = 40
+LDXP_PAGE_SIZE = 100
 MAX_PAGES = 12
 TRACKING_KEYS = {"gclid", "dclid", "fbclid", "msclkid", "yclid", "twclid", "ttclid"}
+_PAGE_SIZE_PARAMETER = re.compile(r"page[\s_-]*size|每页(?:条数|记录数|商品数|数量|大小)|页宽", re.I)
+_PAGE_SIZE_VALIDATION = re.compile(
+    r"超过|超出|超限|大于|最多|最大|无效|非法|不合法|不支持|格式错误|范围"
+    r"|out of range|must be between|must be\s*[<>≤≥]|invalid|maximum|exceeds|too large|unsupported", re.I
+)
+_THROTTLED = re.compile(r"限流|频繁|繁忙|稍后|too many requests|rate limit|busy|retry later", re.I)
+
+
+class ChainPageSizeRejected(ValueError):
+    """The original shop explicitly rejected a larger catalogue page."""
+
+
+def _page_size_rejection(result):
+    if not isinstance(result, dict):
+        return ""
+    message = _title(result.get("msg") or result.get("message"))[:120]
+    if _PAGE_SIZE_PARAMETER.search(message) and _PAGE_SIZE_VALIDATION.search(message) and not _THROTTLED.search(message):
+        return message
+    return ""
+
+
+def _http_page_size_rejection(error):
+    if error.code not in (400, 422) or error.headers.get("Retry-After"):
+        return ""
+    try:
+        body = error.read(4097)
+        if len(body) > 4096:
+            return ""
+        if error.headers.get("Content-Encoding", "").strip().lower() == "gzip":
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            body = decoder.decompress(body, 4097)
+            if not decoder.eof or len(body) > 4096:
+                return ""
+        return _page_size_rejection(json.loads(body))
+    except (ValueError, OSError, zlib.error):
+        return ""
+    finally:
+        error.close()
 
 
 def _number(value):
@@ -176,8 +217,17 @@ def _stock(count, status, minimum=1):
 
 
 def _payload(fetch, url, data):
-    final_url, _, body = fetch(url, data)
-    if urlsplit(final_url).hostname != urlsplit(url).hostname:
+    parts = urlsplit(url)
+    wide_chain_page = (parts.hostname in PLATFORM_LDXP and parts.path == "/shopApi/Shop/goodsList"
+                       and data.get("pageSize", 0) > PAGE_SIZE)
+    try:
+        final_url, _, body = fetch(url, data)
+    except HTTPError as error:
+        if (wide_chain_page and urlsplit(error.url).hostname == parts.hostname
+                and (message := _http_page_size_rejection(error))):
+            raise ChainPageSizeRejected(message) from error
+        raise
+    if urlsplit(final_url).hostname != parts.hostname:
         raise ValueError("店铺目录跳转到其他域名")
     try:
         result = json.loads(body)
@@ -186,6 +236,9 @@ def _payload(fetch, url, data):
     if not isinstance(result, dict):
         raise ValueError("店铺接口返回的格式无法识别")
     if result.get("code") not in (1, "1") or not isinstance(result.get("data"), dict):
+        if (wide_chain_page and result.get("code") not in (1, "1")
+                and (message := _page_size_rejection(result))):
+            raise ChainPageSizeRejected(message)
         message = _title(result.get("msg"))[:120]
         raise ValueError(f"店铺接口未返回公开商品数据{f'（{message}）' if message else ''}")
     return result["data"]
@@ -326,11 +379,17 @@ def _shop_api_offers(items, name, shop_no, base):
 
 def _catalog_ldxp_page(seed, name, shop_no, base, fetch):
     """Read one rotating page so large catalogues do not monopolize the platform."""
+    maximum = PAGE_SIZE if seed.get("ldxp_page_limit") == PAGE_SIZE else LDXP_PAGE_SIZE
     page = seed.get("next_page")
     size = seed.get("next_page_size")
-    if type(page) is not int or page < 2 or type(size) is not int or not 1 <= size <= PAGE_SIZE:
-        page, size = 1, PAGE_SIZE
-    items, total = _shop_api_page(fetch, base, shop_no, page, size)
+    # Finish a partly read catalogue at its saved width before starting a new pass.
+    if type(page) is not int or page < 2 or type(size) is not int or not 1 <= size <= maximum:
+        page, size = 1, maximum
+    try:
+        items, total = _shop_api_page(fetch, base, shop_no, page, size)
+    except ChainPageSizeRejected as error:
+        seed.update(next_page=1, next_page_size=PAGE_SIZE, ldxp_page_limit=PAGE_SIZE)
+        raise ChainPageSizeRejected(f"店铺拒绝 {size} 件的页宽，下轮从首页按 40 件读取（{error}）") from error
     width = min(size, len(items)) if page == 1 and items else size
     # A short/empty continuation also resets the first page width if the catalogue changed.
     has_more = len(items) >= width and (total is None or total > (page - 1) * width + len(items))

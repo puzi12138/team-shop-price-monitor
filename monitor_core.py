@@ -20,7 +20,9 @@ import product_filter
 from portable_shops import PortableShops
 from price_source import fetch_priceai
 from public_fetch import LDXP_LIMITED_INTERVAL, LDXP_REQUEST_INTERVAL, PublicFetch, platform_host, public_url
-from shop_catalog import PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API, confirm_product, discover_shop, product_key
+from shop_catalog import (
+    ChainPageSizeRejected, PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API, confirm_product, discover_shop, product_key,
+)
 from shop_import import canonical_shop, saved_merchants
 
 
@@ -260,7 +262,10 @@ class Monitor:
 
     @staticmethod
     def _init_shop_progress(db):
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='portable_shop_progress'").fetchone():
+        columns = {row[1] for row in db.execute("PRAGMA table_info(portable_shop_progress)")}
+        if columns:
+            if "ldxp_page_limit" not in columns:
+                db.execute("ALTER TABLE portable_shop_progress ADD COLUMN ldxp_page_limit INTEGER")
             return
         # The previous catalogue used page 2 to mean either continuation or a completed scan.
         shops = db.execute("""SELECT s.url,s.seed,s.enabled,r.message,
@@ -278,7 +283,8 @@ class Monitor:
             if enabled and not has_offers and (message or "").startswith(f"读取失败 · {host} 暂停请求至 "):
                 db.execute("UPDATE shops SET last_visit=0 WHERE url=?", (url,))
         db.execute("""CREATE TABLE portable_shop_progress(
-            url TEXT PRIMARY KEY, last_visit INTEGER NOT NULL, next_page INTEGER, next_page_size INTEGER)""")
+            url TEXT PRIMARY KEY, last_visit INTEGER NOT NULL, next_page INTEGER, next_page_size INTEGER,
+            ldxp_page_limit INTEGER)""")
 
     @contextmanager
     def connect(self):
@@ -324,12 +330,15 @@ class Monitor:
         with self.connect() as db:
             stored = {r["url"]: dict(r) for r in db.execute("SELECT * FROM shops")}
             if configured:
-                progress = db.execute("SELECT url,last_visit,next_page,next_page_size FROM portable_shop_progress")
-                for url, visit, page, size in progress:
+                progress = db.execute("""SELECT url,last_visit,next_page,next_page_size,ldxp_page_limit
+                    FROM portable_shop_progress""")
+                for url, visit, page, size, ceiling in progress:
                     if shop := configured.get(url):
                         shop["last_visit"] = visit
                         if page is not None:
                             shop["seed"].update(next_page=page, next_page_size=size)
+                        if ceiling is not None:
+                            shop["seed"]["ldxp_page_limit"] = ceiling
         for r in stored.values():
             r["seed"] = json.loads(r["seed"])
         stored.update(configured)
@@ -404,7 +413,8 @@ class Monitor:
             return [dict(r) for r in db.execute("SELECT name,message,checked_at FROM sources ORDER BY checked_at DESC,name")]
 
     def _record(self, scope, name, rows, notes, seeds=(), failed=False, next_page=None, next_page_size=None,
-                observed=None, supplement=False, portable=False, quote_revision=None, sampled_at=None):
+                observed=None, supplement=False, portable=False, quote_revision=None, sampled_at=None,
+                ldxp_page_limit=None):
         sampled = (sampled_at or self.clock()).astimezone(BEIJING)
         moment = sampled.replace(microsecond=0)
         checked = moment.strftime("%Y-%m-%d %H:%M:%S")
@@ -524,13 +534,16 @@ class Monitor:
                     if until and sampled.timestamp() >= until + LDXP_RECOVERY_SECONDS:
                         db.execute("UPDATE platform_state SET limited=0 WHERE host='wzyp.cn' AND limited=1")
                 if portable:
-                    db.execute("UPDATE portable_shop_progress SET next_page=?,next_page_size=? WHERE url=?",
-                               (next_page, next_page_size, scope))
+                    db.execute("""UPDATE portable_shop_progress SET next_page=?,next_page_size=?,
+                        ldxp_page_limit=COALESCE(?,ldxp_page_limit) WHERE url=?""",
+                               (next_page, next_page_size, ldxp_page_limit, scope))
                 elif current := db.execute("SELECT seed FROM shops WHERE url=?", (scope,)).fetchone():
                     stored = json.loads(current[0])
                     stored["next_page"] = next_page
                     if next_page_size:
                         stored["next_page_size"] = next_page_size
+                    if ldxp_page_limit is not None:
+                        stored["ldxp_page_limit"] = ldxp_page_limit
                     db.execute("UPDATE shops SET seed=? WHERE url=?", (json.dumps(stored), scope))
         return message
 
@@ -849,6 +862,10 @@ class Monitor:
                     attempted += 1
                     try:
                         rows, notes, sampled_at = future.result()
+                    except ChainPageSizeRejected as error:
+                        self._record(url, shop["name"], [], [error], failed=True, quote_revision=quote_revision,
+                                     next_page=seed["next_page"], next_page_size=seed["next_page_size"],
+                                     ldxp_page_limit=seed["ldxp_page_limit"], portable=shop["origin"] == PORTABLE)
                     except Exception as error:
                         self._record(url, shop["name"], [], [error], failed=True, quote_revision=quote_revision)
                     else:
