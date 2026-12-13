@@ -105,6 +105,21 @@ class ProductFilterTests(unittest.TestCase):
         self.assertEqual([sample["price"] for sample in self.monitor.saved_history() if sample["variant"] == "daily"],
                          ["5.00", "5.00"])
 
+    def test_upgrade_replaces_a_disguised_code_service_with_the_same_round_runner_up(self):
+        service = "【Codex】【单次】codex plus全球接马 高成功率 cdk发货 1分钟重置100%成功"
+        self.set_catalogue([item("G9121", 4.5, title=DAILY)])
+        self.sample(0)
+        with self.monitor.connect() as db:
+            db.execute("PRAGMA user_version=2")
+            db.execute("UPDATE market_minimums SET value='2.50',title=?,url=? WHERE tier=4 AND metric='total'",
+                       (service, PRODUCTS + "G9122"))
+            db.execute("UPDATE offers SET title=? WHERE source=?", (service, PRICEAI))
+        self.monitor.close()
+        self.monitor = self.fixture.build()
+        self.assert_amounts("total", ["4.50"])
+        self.assertEqual([row["source"] for row in self.monitor.saved_history()], [STORE])
+        self.assertEqual([row["source"] for row in self.monitor.latest_round()[1]], [STORE])
+
     def test_original_detail_rejects_aggregate_with_a_different_title(self):
         quote = item("G9130", 2.01, title="ChatGPT Plus 会员")
         self.fixture.aggregate_rows = [quote]

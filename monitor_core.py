@@ -227,14 +227,14 @@ class Monitor:
 
     @staticmethod
     def _uncategorize_excluded_offers(db):
-        if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
             return False
         # These rows keep their original IDs and samples. A later, genuine
         # offer at the same URL and variant gets its own history.
         rows = db.execute("SELECT id,tier,title FROM offers WHERE tier IS NOT NULL").fetchall()
         db.executemany("UPDATE offers SET tier=NULL,seen=0 WHERE id=?",
                        ((row["id"],) for row in rows if product_filter.automatic_exclusion(row)))
-        db.execute("PRAGMA user_version=2")
+        db.execute("PRAGMA user_version=3")
         return True
 
     @staticmethod

@@ -250,6 +250,10 @@ class PricingWindowTests(unittest.TestCase):
             "ChatGPT Plus 簡訊驗證碼",
             "（一次性版）codex plus全球接马 高成功率 cdk发货 1分钟重置100%成功 强烈推荐 【自主换号】",
             "Codex Plus 全球接碼｜自助換號",
+            "【Codex】【单次】codex plus全球接马 高成功率 cdk发货 1分钟重置100%成功",
+            "【单次】Codex Plus 美国接码 CDK发货",
+            "Codex Plus 全球接🐎",
+            "ChatGPT Plus 多国接码 高成功率",
             "5x Team 头车｜仅售接🐎服务｜Plus 账号可用",
             "Team 二车专用 接玛平台",
             "三车用接马｜自助取号",
@@ -264,6 +268,7 @@ class PricingWindowTests(unittest.TestCase):
         for title, tier in (
             ("UPI 手搓plus 带账密2FA 未接🐴 默认日抛", 4),
             ("ChatGPT Plus 已接马", 4),
+            ("Plus 独享成品号｜账密 2FA｜未接马｜单次首登质保", 4),
             ("ChatGPT Plus 需要自行接码", 4),
             ("域名邮箱plus成品号，质保首登，登录codex需验证手机号", 4),
             ("Plus独享成品号｜未接玛｜账号+密码+2FA+取码链接", 4),
