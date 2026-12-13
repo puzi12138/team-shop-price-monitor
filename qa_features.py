@@ -74,6 +74,7 @@ class Fixture:
         direct_rows = [dict(row) for row in self.store_rows]
         aggregate_rows = [dict(row, source_time=input_time) for row in self.aggregate_rows]
         with patch.object(monitor_core, "fetch_priceai", return_value=(aggregate_rows, [], [])), patch.object(
+            monitor_core, "fetch_pricememo", return_value=([], [], [])), patch.object(
             monitor_core, "discover_shop", return_value=(direct_rows, [])
         ):
             monitor.refresh()

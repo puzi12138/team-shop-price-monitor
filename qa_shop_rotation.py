@@ -37,6 +37,7 @@ class CatalogueRotationTests(unittest.TestCase):
                                     time_ns=lambda: int(self.now.timestamp()) * 1_000_000_000)
         self.enterContext(patch("monitor_core.time", fake_time))
         self.enterContext(patch("monitor_core.fetch_priceai", return_value=([], [], [])))
+        self.enterContext(patch("monitor_core.fetch_pricememo", return_value=([], [], [])))
         self.enterContext(patch("monitor_core.discover_shop", side_effect=self.catalogue))
         self.monitor = self.reopen()
         self.monitor.set_platform_16688_enabled(True)

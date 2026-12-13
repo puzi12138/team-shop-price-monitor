@@ -16,7 +16,7 @@ PERIODS = {
 ALL_TIERS = "全部类别"
 TIER_VALUES = {name: tier for tier, name in TIER_LABELS.items()}
 TIERS = {ALL_TIERS: None, **TIER_VALUES}
-SOURCES = {"全部来源": None, "店铺": "店铺", "PriceAI": "PriceAI"}
+SOURCES = {"全部来源": None, "店铺": "店铺", "PriceAI": "PriceAI", "PriceMemo": "PriceMemo"}
 STOCKS = {"全部库存": "all", "有货": "in", "缺货": "out", "库存未知": "unknown"}
 
 
@@ -68,7 +68,7 @@ class PriceHistoryView(ttk.Frame):
         ("title", "商品", 308, "w"),
         ("stock", "采样库存", 86, "center"),
         ("shop", "店铺", 124, "w"),
-        ("source", "来源", 76, "center"),
+        ("source", "来源", 94, "center"),
         ("product_updated_at", "商品更新时间（北京）", 180, "center"),
         ("observed_change_at", "本机记录变动（北京）", 180, "center"),
     )
@@ -113,7 +113,7 @@ class PriceHistoryView(ttk.Frame):
         filter_groups = (
             self._select(toolbar, "采样范围", self.period, PERIODS, 0, 9),
             self._select(toolbar, "类别", self.tier, TIERS, 1, 8),
-            self._select(toolbar, "来源", self.source, SOURCES, 2, 8),
+            self._select(toolbar, "来源", self.source, SOURCES, 2, 10),
             self._select(toolbar, "库存", self.stock, STOCKS, 3, 8),
         )
         search_group = ttk.Frame(toolbar, style="Card.TFrame")

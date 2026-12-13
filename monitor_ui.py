@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import webbrowser
 
 from email_settings_view import EmailSettingsPanel
-from price_history_view import (ALL_TIERS, TIER_VALUES, PriceHistoryView,
+from price_history_view import (ALL_TIERS, SOURCES, TIER_VALUES, PriceHistoryView,
                                 beijing_time, product_update_label)
 from trend_view import SERIES, TrendView
 
@@ -55,14 +55,14 @@ QUOTE_COLUMNS = (
     ("total_price", "总价", 86, "e"),
     ("hourly_price", "每小时估价", 100, "e"),
     ("stock", "库存", 84, "center"),
-    ("source", "来源", 74, "center"),
+    ("source", "来源", 94, "center"),
     ("product_updated_at", "商品更新时间（北京）", 184, "center"),
     ("observed_change_at", "本机记录变动（北京）", 184, "center"),
     ("trend", "曲线比对", 98, "center"),
     ("status", "状态", 138, "w"),
     ("change", "变动", 82, "center"),
     ("checked_at", "采样时间（北京）", 157, "center"),
-    ("source_time", "PriceAI 记录（北京）", 167, "center"),
+    ("source_time", "来源记录（北京）", 167, "center"),
 )
 COMPACT_QUOTE_FIRST = ("tier", "total_price", "hourly_price", "stock", "title", "shop")
 COMPACT_QUOTE_COLUMNS = COMPACT_QUOTE_FIRST + tuple(
@@ -72,7 +72,7 @@ SHOP_COLUMNS = (
     ("name", "店铺", 156, "w"),
     ("enabled", "监控", 104, "center"),
     ("url", "网址", 500, "w"),
-    ("origin", "添加方式", 104, "w"),
+    ("origin", "添加方式", 126, "w"),
 )
 STATUS_COLUMNS = (
     ("name", "来源", 186, "w"),
@@ -95,7 +95,7 @@ ALERT_COLUMNS = (
     ("title", "商品", 252, "w"),
     ("shop", "店铺", 96, "w"),
     ("reason", "原因", 113, "w"),
-    ("source", "来源", 60, "center"),
+    ("source", "来源", 94, "center"),
 )
 BLOCKLIST_COLUMNS = (
     ("title", "商品", 230, "w"),
@@ -181,7 +181,7 @@ def _quote_key(row):
 
 
 def _source_time(row):
-    if row.get("source") != "PriceAI":
+    if row.get("source") not in ("PriceAI", "PriceMemo"):
         return ""
     moment = beijing_time(row.get("source_time"))
     return f"{moment:%Y-%m-%d %H:%M:%S}" if moment else ""
@@ -544,7 +544,7 @@ class DesktopMonitor:
         basic = ttk.Frame(filters, style="Card.TFrame")
         basic.grid(row=0, column=0, sticky="w")
         self._filter(basic, self.tier, (ALL_TIERS, *TIER_VALUES), 8, 0)
-        self._filter(basic, self.source, ("全部来源", "PriceAI", "店铺"), 8, 1)
+        self._filter(basic, self.source, tuple(SOURCES), 10, 1)
         self._filter(basic, self.stock, ("全部库存", "有货", "缺货", "库存未知"), 8, 2)
         advanced = ttk.Frame(filters, style="Card.TFrame")
         advanced.grid(row=0, column=1, sticky="w")

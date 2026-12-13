@@ -164,7 +164,8 @@ class ChainCatalogueTests(unittest.TestCase):
                     defaults = () if portable else (("测试店铺", url),)
                     return Monitor(path, self.catalogue.fetch, starter_shops=defaults, shop_list=personal)
 
-                with patch("monitor_core.fetch_priceai", return_value=([], [], [])):
+                with patch("monitor_core.fetch_priceai", return_value=([], [], [])), patch(
+                        "monitor_core.fetch_pricememo", return_value=([], [], [])):
                     monitor = instance()
                     monitor.refresh()
                     failure = next(row["message"] for row in monitor.statuses() if row["name"] == "测试店铺")

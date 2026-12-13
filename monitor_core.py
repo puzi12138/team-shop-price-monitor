@@ -19,6 +19,7 @@ import market_metrics
 import product_filter
 from portable_shops import PortableShops
 from price_source import fetch_priceai
+from pricememo_source import fetch_pricememo
 from public_fetch import LDXP_LIMITED_INTERVAL, LDXP_REQUEST_INTERVAL, PublicFetch, platform_host, public_url
 from shop_catalog import (
     ChainPageSizeRejected, PLATFORM_16688, PLATFORM_LDXP, PLATFORM_SHOP_API, confirm_product, discover_shop,
@@ -28,6 +29,8 @@ from shop_import import canonical_shop, saved_merchants
 
 
 PRICEAI = "PriceAI"
+PRICEMEMO = "PriceMemo"
+AGGREGATORS = (PRICEAI, PRICEMEMO)
 STORE = "店铺"
 PORTABLE = "常用清单"
 BEIJING = timezone(timedelta(hours=8))
@@ -468,19 +471,22 @@ class Monitor:
             db.execute("UPDATE shops SET enabled=?,last_visit=0 WHERE url=?", (int(enabled), url))
             db.execute("UPDATE offers SET seen=0 WHERE scope=?", (url,))
 
-    def _seed(self, db, seed):
+    def _seed(self, db, seed, source=PRICEAI):
         address = public_url(seed["url"])
         url = canonical_shop(address) or address.rstrip("/")
         name = seed.get("name") or urlsplit(url).hostname
         previous = db.execute("SELECT name,origin,seed FROM shops WHERE url=?", (url,)).fetchone()
+        if previous and source == PRICEMEMO:
+            # Directory discovery must not replace a saved merchant ID or paging state.
+            return
         combined = json.loads(previous["seed"]) if previous else {}
         if previous and previous["origin"] == "手动添加":
             name = previous["name"]
         combined.update({k: v for k, v in seed.items() if v})
         combined.update(name=name, url=url)
-        db.execute("""INSERT INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,'PriceAI 发现',?)
+        db.execute("""INSERT INTO shops(url,name,enabled,origin,seed) VALUES(?,?,1,?,?)
             ON CONFLICT(url) DO UPDATE SET name=excluded.name,seed=excluded.seed""",
-                   (url, name, json.dumps(combined, ensure_ascii=False)))
+                   (url, name, f"{source} 发现", json.dumps(combined, ensure_ascii=False)))
 
     def import_shops(self, file_path):
         entries = saved_merchants(file_path)
@@ -500,7 +506,7 @@ class Monitor:
         sampled = (sampled_at or self.clock()).astimezone(BEIJING)
         moment = sampled.replace(microsecond=0)
         checked = moment.strftime("%Y-%m-%d %H:%M:%S")
-        source = PRICEAI if scope == PRICEAI else STORE
+        source = scope if scope in AGGREGATORS else STORE
         count = 0
         new_exclusions = 0
         with self.connect() as db:
@@ -521,7 +527,7 @@ class Monitor:
                         (SELECT id FROM offers WHERE scope=?)""", (scope,))
             for seed in seeds:
                 try:
-                    self._seed(db, seed)
+                    self._seed(db, seed, source if source in AGGREGATORS else PRICEAI)
                 except (ValueError, KeyError):
                     continue
             excluded = product_filter.original_verification_keys(db)
@@ -570,7 +576,7 @@ class Monitor:
                 listed_at = str(row.get("listed_at") or "")
                 product_updated_at = row.get("product_updated_at") or None
                 stale = int(bool(row.get("source_stale")))
-                identical_snapshot = (source == PRICEAI and source_time and old and
+                identical_snapshot = (source in AGGREGATORS and source_time and old and
                                       old["source_time"] == source_time and old["stock"] == stock and
                                       old["price"] == price and old["currency"] == currency)
                 change = old["change"] if identical_snapshot else movement(old, price, currency)
@@ -673,9 +679,11 @@ class Monitor:
         for shop in shops:
             by_name.setdefault(shop["name"], set()).add(shop["url"])
         extra = {}
-        notes = []
+        notes = {source: [] for source in AGGREGATORS}
         checked = set(scanned_products)
+        attempted = set()
         for q in quotes:
+            source = q.get("aggregator", PRICEAI)
             tier = tier_for(q.get("title"), q.get("context"))
             if not tier or q.get("source_stale") or not q.get("url"):
                 continue
@@ -685,26 +693,32 @@ class Monitor:
                 continue
             targets = by_name.get(q.get("shop"), set())
             seed = by_product.get(key, {})
-            expected = seed.get("url") or (next(iter(targets)) if len(targets) == 1 else "")
+            expected = q.get("shop_url") or seed.get("url") or (next(iter(targets)) if len(targets) == 1 else "")
             if expected in paused or (not expected and targets & paused):
                 continue
             from_16688 = (is_16688_offer(q) or is_16688_offer(seed) or is_16688_offer({"url": expected}))
             if from_16688 and not self.platform_16688_enabled(quote_revision=self._active_quote_revision):
                 continue
-            checked.add(sku)
+            # A stale title or merchant from one directory must not veto the
+            # other directory's match. Never retry an identical lookup.
+            lookup = (sku, expected or q.get("source_id"), q.get("title"))
+            if lookup in attempted:
+                continue
+            attempted.add(lookup)
             try:
                 row, note = confirm_product(dict(q, shop_url=expected or q.get("shop_url")), fetch)
             except (OSError, ValueError, RuntimeError) as error:
                 row, note = None, short_message(error)
             if row is None:
                 if note:
-                    notes.append(f"{q.get('shop') or '商品'}：{note}")
+                    notes[source].append(f"{q.get('shop') or '商品'}：{note}")
                 continue
             if str(row.get("variant") or "") != sku[1]:
-                notes.append("店铺详情未确认同一规格")
+                notes[source].append("店铺详情未确认同一规格")
                 continue
+            checked.add(sku)
             if note and is_verification_service(row["title"]):
-                notes.append(f"{q.get('shop') or '商品'}：{note}")
+                notes[source].append(f"{q.get('shop') or '商品'}：{note}")
             url = row.get("shop_url") or expected
             scope = (canonical_shop(url) or url.rstrip("/")) if url else ""
             # An unlabelled single-product site can still be checked by its full URL.
@@ -716,7 +730,7 @@ class Monitor:
             if scope not in known:
                 with self.connect() as db:
                     self._seed(db, {"url": scope, "name": row.get("shop") or q.get("shop"),
-                                    "product_url": row["url"]})
+                                    "product_url": row["url"]}, source)
             extra.setdefault(scope, []).append(row)
         for scope, rows in extra.items():
             self._record(scope, known.get(scope, {}).get("name") or rows[0].get("shop") or scope,
@@ -730,7 +744,7 @@ class Monitor:
             decisions = {}
         for r in observed:
             grouped.setdefault(identity(r), {}).setdefault(r["source"], []).append(r)
-            reason = "本轮未获原店库存确认" if r["source"] == PRICEAI else "同商品已按原店核实结果比价"
+            reason = "本轮未获原店库存确认" if r["source"] in AGGREGATORS else "同商品已按原店核实结果比价"
             decisions[r["id"]] = (False, False, reason, reason)
         for key, sources in grouped.items():
             stores = sources.get(STORE, [])
@@ -747,14 +761,15 @@ class Monitor:
                     decisions[r["id"]] = (False, False, "原店同规格数据冲突", "原店同规格数据冲突")
                 continue
             effective = direct
+            aggregates = sources.get(PRICEAI, []) + sources.get(PRICEMEMO, [])
             if not direct["price"]:
-                match = next((p for p in sources.get(PRICEAI, []) if p["price"] and p["stock"] is True
+                match = next((p for p in aggregates if p["price"] and p["stock"] is True
                               and same_title(direct["title"], p["title"])), None)
                 if match:
                     effective = match
             status, hours, deadline = pricing_window(direct["title"], direct.get("listed_at"), now)
             total, hourly = amounts(effective["price"], direct["min_qty"], hours)
-            for q in sources.get(PRICEAI, []):
+            for q in aggregates:
                 reason = "同款已采用原店标价" if direct["price"] else "原店未确认同款的有效聚合报价"
                 if direct["stock"] is False:
                     reason = "原店已确认缺货"
@@ -843,15 +858,19 @@ class Monitor:
             rows = [dict(row, is_16688=True) for row in rows]
         return rows, notes, self.clock()
 
-    def _scan_priceai(self):
-        quotes, seeds, notes = fetch_priceai(self._fetch_in_round, cache_path=self.folder / "team-cache.json")
+    def _scan_aggregate(self, source):
+        if source == PRICEAI:
+            read, cache = fetch_priceai, "team-cache.json"
+        else:
+            read, cache = fetch_pricememo, "pricememo-cache.json"
+        quotes, seeds, notes = read(self._fetch_in_round, cache_path=self.folder / cache)
         products_16688 = {product_key(seed["product_url"]) for seed in seeds
                          if seed.get("product_url") and is_16688_offer(seed)}
         if products_16688:
             quotes = [dict(quote, is_16688=True)
                       if quote.get("url") and product_key(quote["url"]) in products_16688 else quote
                       for quote in quotes]
-        return quotes, seeds, notes, self.clock()
+        return [dict(q, aggregator=source) for q in quotes], seeds, list(notes), self.clock()
 
     def _platform_allows_offer(self, row):
         return not is_16688_offer(row) or self.platform_16688_enabled(quote_revision=self._active_quote_revision)
@@ -886,21 +905,20 @@ class Monitor:
         deferred, host_pauses = {}, {}
         visit = max(time.time_ns() // 1_000_000, max((s["last_visit"] for s in shops.values()), default=0))
         attempted = 0
-        quotes, seeds, agg_notes = [], [], []
-        aggregate_failed = False
-        aggregate_at = None
+        aggregates = {}
+        seeds = []
         details_by_host = {}
         detail_notes = {}
         native_hosts = PLATFORM_16688 | PLATFORM_SHOP_API
 
         with ThreadPoolExecutor(max_workers=SCAN_WORKERS, thread_name_prefix="catalogue") as pool:
-            snapshot = pool.submit(self._scan_priceai)
+            snapshots = {pool.submit(self._scan_aggregate, source): source for source in AGGREGATORS}
             running = {}
             confirmations = {}
             busy = set()
             while not self._closed.is_set():
                 for _ in range(len(host_order)):
-                    if len(busy) + (snapshot is not None) >= SCAN_WORKERS:
+                    if len(busy) + len(snapshots) >= SCAN_WORKERS:
                         break
                     host = host_order.popleft()
                     host_order.append(host)
@@ -930,7 +948,7 @@ class Monitor:
                 # check of an item the catalogue already covered.
                 generic_catalogue_pending = (any(queue and host not in native_hosts for host, queue in queues.items())
                                              or any(entry[0] not in native_hosts for entry in running.values()))
-                if not generic_catalogue_pending:
+                if not snapshots and not generic_catalogue_pending:
                     for host, ranked in list(details_by_host.items()):
                         if len(busy) >= SCAN_WORKERS:
                             break
@@ -941,26 +959,26 @@ class Monitor:
                         busy.add(host)
                         del details_by_host[host]
 
-                pending = set(running) | confirmations.keys()
-                if snapshot is not None:
-                    pending.add(snapshot)
+                pending = set(running) | confirmations.keys() | snapshots.keys()
                 if not pending:
                     break
                 completed, _ = wait(pending, return_when=FIRST_COMPLETED)
                 if self._closed.is_set():
                     break
-                if snapshot in completed:
+                for snapshot in snapshots.keys() & completed:
                     completed.remove(snapshot)
+                    source = snapshots.pop(snapshot)
                     try:
-                        quotes, seeds, agg_notes, aggregate_at = snapshot.result()
+                        quotes, discovered, notes, sampled_at = snapshot.result()
                         configured = self.portable.get()
                         with self.connect() as db:
-                            for seed in seeds:
+                            for seed in discovered:
                                 try:
                                     if (canonical_shop(seed["url"]) or seed["url"]) not in configured:
-                                        self._seed(db, seed)
+                                        self._seed(db, seed, source)
                                 except (KeyError, ValueError):
                                     continue
+                        seeds.extend(discovered)
                         shops = self._all_shops()
                         known_hosts = set(queues)
                         self._queue_catalogues(shops, queues, queued)
@@ -968,11 +986,9 @@ class Monitor:
                         for quote in quotes:
                             if (url := quote.get("url")) and self._platform_allows_offer(quote):
                                 details_by_host.setdefault(catalogue_host(url), []).append(quote)
+                        aggregates[source] = quotes, notes, False, sampled_at
                     except Exception as error:
-                        quotes, seeds, agg_notes = [], [], [error]
-                        details_by_host.clear()
-                        aggregate_failed = True
-                    snapshot = None
+                        aggregates[source] = [], [short_message(error)], True, self.clock()
 
                 for future in completed:
                     if future in confirmations:
@@ -1023,15 +1039,16 @@ class Monitor:
         with self.connect() as db:
             db.executemany("""UPDATE offers SET seen=0 WHERE scope=?
                 AND id NOT IN (SELECT offer_id FROM quote_round_offers)""", [(url,) for url in deferred])
-        agg_notes = list(agg_notes)
-        for host in dict.fromkeys(catalogue_host(quote["url"]) for quote in quotes if quote.get("url")):
-            agg_notes.extend(detail_notes.get(host, ()))
+        for source, (_, notes, _, _) in aggregates.items():
+            for host_notes in detail_notes.values():
+                notes.extend(host_notes[source])
         for host, until in host_pauses.items():
             count = sum(host == deferred_host for deferred_host in deferred.values())
             if count:
                 retry = datetime.fromtimestamp(until, BEIJING).strftime("%m-%d %H:%M")
-                agg_notes.append(f"{host} 限流至 {retry}，{count} 家店铺等待复查")
-        return quotes, agg_notes, aggregate_failed, aggregate_at
+                for _, notes, _, _ in aggregates.values():
+                    notes.append(f"{host} 限流至 {retry}，{count} 家店铺等待复查")
+        return aggregates
 
     def refresh(self, report=lambda _: None):
         if self._closed.is_set() or not self.latch.acquire(blocking=False):
@@ -1050,24 +1067,26 @@ class Monitor:
                 return
             quote_revision = self._begin_quote_round()
             self._active_quote_revision = quote_revision
-            report("本轮开始 · 正在并行读取店铺和 PriceAI")
+            report("本轮开始 · 正在并行读取店铺、PriceAI 和 PriceMemo")
             observed = []
             result = self._collect_catalogues(report, observed, quote_revision)
             if self._closed.is_set():
                 self._abort_quote_round(quote_revision)
                 return
-            quotes, agg_notes, aggregate_failed, aggregate_at = result
             catalog = {identity(r): r for r in observed}
-            for q in quotes:
-                match = catalog.get(identity(dict(q, tier=tier_for(q.get("title"), q.get("context"))))) if q.get("url") else None
-                if match and same_title(match["title"], q["title"]):
-                    if match.get("listed_at"):
-                        q["listed_at"] = match["listed_at"]
-                    if match.get("product_updated_at"):
-                        q["product_updated_at"] = match["product_updated_at"]
-                    q["min_order_quantity"] = match["min_qty"]
-            report(self._record(PRICEAI, PRICEAI, quotes, agg_notes, failed=aggregate_failed, observed=observed,
-                                quote_revision=quote_revision, sampled_at=aggregate_at))
+            for source in AGGREGATORS:
+                quotes, notes, failed, sampled_at = result[source]
+                for q in quotes:
+                    tier = tier_for(q.get("title"), q.get("context"))
+                    match = catalog.get(identity(dict(q, tier=tier))) if q.get("url") else None
+                    if match and same_title(match["title"], q["title"]):
+                        for field in ("listed_at", "product_updated_at"):
+                            if match.get(field):
+                                q[field] = match[field]
+                        q["min_order_quantity"] = match["min_qty"]
+                message = self._record(source, source, quotes, notes, failed=failed, observed=observed,
+                                       quote_revision=quote_revision, sampled_at=sampled_at)
+                report(f"{source} · {message}")
             now = self.clock().astimezone(BEIJING)
             cutoff = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
             paused = {s["url"] for s in self.shops() if not s["enabled"]}
@@ -1298,7 +1317,7 @@ class Monitor:
                 r["trend_total"] = bool(r["trend_total"])
                 r["trend_hourly"] = bool(r["trend_hourly"])
             r["stock"] = None if status or r["stock"] is None else bool(r["stock"])
-            base = status or ("聚合报价" if r["source"] == PRICEAI else "店内标价")
+            base = status or ("聚合报价" if r["source"] in AGGREGATORS else "店内标价")
             minimum = f"单价 {r['price']} · {r['min_qty']:g} 件起购" if r["min_qty"] and r["min_qty"] > 1 else ""
             r["status"] = " · ".join(filter(None, (base, expiry, minimum)))
             if expiry == "已到期":

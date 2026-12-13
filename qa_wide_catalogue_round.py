@@ -57,6 +57,7 @@ class WideCatalogueRoundTests(unittest.TestCase):
                                       "smtp.example.invalid", 465, "ssl", True, "fixture-password")
         monitor.set_offer_blocked({"url": PRODUCT + "81", "title": PLUS, "tier": 4}, True)
         with (patch("monitor_core.fetch_priceai", return_value=([], [], [])),
+              patch("monitor_core.fetch_pricememo", return_value=([], [], [])),
               patch.object(monitor, "_schedule_email"),
               patch("mail_delivery.smtplib.SMTP_SSL", return_value=smtp) as transport):
             monitor.refresh()

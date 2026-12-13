@@ -115,7 +115,8 @@ class MonitorAcceptance(unittest.TestCase):
             monitor.set_platform_16688_enabled(True)
 
             def refresh():
-                monitor.refresh(fixture.events.append)
+                with patch.object(monitor_core, "fetch_pricememo", return_value=([], [], [])):
+                    monitor.refresh(fixture.events.append)
                 return {(row["source"], row["url"].rsplit("/", 1)[-1]): row
                         for row in monitor.latest()}
 

@@ -463,6 +463,7 @@ class EmailDeliveryTests(unittest.TestCase):
             return rows[seed["url"]], []
 
         with (patch("monitor_core.fetch_priceai", return_value=([], [], [])),
+              patch("monitor_core.fetch_pricememo", return_value=([], [], [])),
               patch("monitor_core.discover_shop", side_effect=catalogue),
               patch.object(self.monitor, "_schedule_email"),
               patch.object(market_metrics, "deliver_pending")):

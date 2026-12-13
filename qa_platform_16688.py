@@ -109,7 +109,8 @@ class Platform16688Tests(unittest.TestCase):
         self.market.now = START + timedelta(minutes=minutes)
         self.market.requests.clear()
         self.market.chain_started.clear()
-        with patch("price_source.datetime", wraps=datetime) as clock:
+        with patch("price_source.datetime", wraps=datetime) as clock, patch(
+                "monitor_core.fetch_pricememo", return_value=([], [], [])):
             clock.now.return_value = self.market.now
             self.monitor.refresh()
 
